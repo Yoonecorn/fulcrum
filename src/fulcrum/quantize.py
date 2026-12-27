@@ -922,6 +922,28 @@ def worker_pool(n: int):
             if _Pools.open == 0:
                 _Pools.limit.restore_original_limits()
 
+def bounded_map(pool, max_in_flight: int, fn, items):
+    """Yield fn(item) in input order while keeping at most max_in_flight futures live in memory."""
+    from collections import deque
+
+    it = iter(items)
+    cap = max(int(max_in_flight), 1)
+    pending = deque()
+    for _ in range(cap):
+        try:
+            pending.append(pool.submit(fn, next(it)))
+        except StopIteration:
+            break
+    while pending:
+        fut = pending.popleft()
+        try:
+            nxt = next(it)
+            pending.append(pool.submit(fn, nxt))
+        except StopIteration:
+            pass
+        yield fut.result()
+
+
 
 @lru_cache(maxsize=1)
 def _libraries() -> ThreadpoolController:

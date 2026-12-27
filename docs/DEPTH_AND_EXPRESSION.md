@@ -178,6 +178,10 @@ lesions, mouse pancreas; as they are, with a type's genes halved, with one arm t
 | curve of the fit to noise (1.4) | 256 points, lower end | accuracy | 4 / 8, 3 / 5 |
 | samples of cells for the map | 65,536 and 8,192 | run time | 0 / 0, 5 / 3 |
 | binomial law | expansion from 64 molecules on | accuracy | 3 / 4 |
+| 1-byte pair-encoded CSR (`_packed.py`) | counts 1–8 with gap 1–2^(8-x) into 1 byte (sentinel 0 escapes to `dc`/`dx`) | lossless in-RAM compression for backed & thinned counts (bit-exact) | 0 / 0 |
+| backed HDF5 ingest chunk (`chunk_rows`) | 16,384 rows | single-pass streaming validation & packing of backed `.h5ad` files | 0 / 0 |
+| depth-equalization piece & chunk caps (`depth.py`) | 2^20 nonzeros/piece (`Logs.pieces`), 8,192 rows (`moved`), 65,536 rows (`totals`/`wealth`) | bounded RAM & thread parallelism (bit-exact) | 0 / 0 |
+| expression collapse window & table budgets (`expression.py`) | 2^21 nonzeros/window (`States.table`, `leaf_tables`), 512 MB (`States.statistics`), 256 MB (`StateTest.genes`) | bounded live dense-table memory on million-cell cohorts (bit-exact) | 0 / 0 |
 
 Four of them change more than a fifth of the called cells in one direction: at which part of the law the scale of a contrast is read, the sizes of change, the share of changed genes, and the level of the logarithm. All
 of that happens in three of the four cohorts, with 4 to 6 donors a side and p-values next to .05, where all cells of a population are called or none, and

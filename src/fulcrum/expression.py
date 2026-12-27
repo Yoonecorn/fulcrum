@@ -38,7 +38,8 @@ from .calibration import StratifiedPermutationStream
 from .depth import alike, anew, kept, lots, mixed, totals, uniform
 from .glmm import nuisance_basis
 from .multires import lone_share, overlap_tree, resolution_posterior, stopping_prior
-from .quantize import _cpu_worker_budget, worker_pool
+from ._packed import CompactCSR
+from .quantize import _cpu_worker_budget, bounded_map, worker_pool
 
 SIZES = 1.0, 0.25                # variances of the log fold-changes that are looked for: one e-fold, as for abundance, or half of one
 TOGETHER = 2 ** 21               # numbers per array in the innermost loop: run time only. One thread is a third faster with less, but many threads would wait for each other after every step
@@ -308,19 +309,33 @@ class Table:
         return math.sqrt(variance_trend(np.square(b), 1 / r, np.ones(self.G)))
 
     def likelihood(self, every: bool) -> tuple[np.ndarray, np.ndarray | None]:
-        """Log fold-change of every gene in the study, and its log likelihood ratio for a change, averaged over both ways to read the effect: of the study alone (1 x genes), or of all
-        reference sets, too (1 + sets x genes). A set without a contrast here, or that repeats the arms of the study among the donors that are present, is no reference: another one stands in
-        for it. None if there is no reference at all."""
-        s, f, row, other = np.float32(-np.inf), np.float32, np.cumsum(self.good) - 1, self.good.copy()
+        """Log fold-change of every gene in the study, and its log likelihood ratio for a change, averaged over both ways to read the effect (contrast-row striped for bounded RAM)."""
+        f, row, other = np.float32, np.cumsum(self.good) - 1, self.good.copy()
         other[self.good] = np.abs(self.V @ self.V[0]) < 1 - 1e-4
-        for known, (b, r) in zip(self.known.astype(f), self.changes(slice(None if every else 1))):          # the last, plain one is reported
-            t2 = b * b * r
-            s = np.logaddexp(s, log_bayes_factor(t2 / (t2 + f(self.nu)), 1 + known * f(SIZES[0]), f(self.nu)))
         if not other.any():
-            return b[0], None
+            b0 = None
+            for b, _ in self.changes(slice(1)):
+                b0 = b[0]
+            return b0, None
+        n_sets = self.sets if every else 1
+        strip = max(1, (2 ** 19) // max(self.G, 1))
+        s = np.full((n_sets, self.G), f(-np.inf), dtype=f)
+        known_f = self.known.astype(f)
+        b0 = None
+        for s0 in range(0, n_sets, strip):
+            s1 = min(s0 + strip, n_sets)
+            for k_idx, (known, (b, r)) in enumerate(zip(known_f, self.changes(slice(s0, s1)))):
+                if s0 == 0:
+                    b0 = b[0].copy()
+                t2 = b * b * r
+                lbf_k = log_bayes_factor(t2 / (t2 + f(self.nu)), f(1.0) + known * f(SIZES[0]), f(self.nu))
+                if k_idx == 0:
+                    s[s0:s1] = lbf_k
+                else:
+                    np.logaddexp(s[s0:s1], lbf_k, out=s[s0:s1])
         row = np.where(other, row, np.resize(row[other], len(row)))[:len(row) if every else 1]
         row[0] = 0
-        return b[0], s[row] - f(math.log(2))
+        return b0, s[row] - f(math.log(2))
 
 
 def log_bayes_factor(z, q, nu: float):
@@ -354,15 +369,37 @@ def sums(t2: np.ndarray, r: np.ndarray, nu: float, share: float) -> np.ndarray:
     return out
 
 
-def leaf_tables(X, leaf: np.ndarray, depth: np.ndarray, M: int, threads: int = 1, together: int = 2 ** 23) -> tuple[np.ndarray, np.ndarray]:
-    """Per leaf and gene: counts P and squared deviations W of the cells from the leaf's profile, sum over cells of (count - p depth)^2."""
+def leaf_tables(X, leaf: np.ndarray, depth: np.ndarray, M: int, threads: int = 1, together: int = 2 ** 21) -> tuple[np.ndarray, np.ndarray]:
+    """Per leaf and gene: counts P and squared deviations W of the cells from the leaf's profile (chunked CSR-SpMM for bounded RAM)."""
     P, W, cross, cells = np.zeros((M, X.shape[1])), np.zeros((M, X.shape[1])), np.zeros((M, X.shape[1])), np.argsort(leaf, kind="stable")
     begin = np.concatenate([[0], np.cumsum(np.bincount(leaf, minlength=M))])
-    stored = np.concatenate([[0], np.cumsum(np.diff(X.indptr)[cells])])[begin]
+    cell_nnz = np.diff(X.indptr)[cells]
+    cum_nnz = np.concatenate([[0], np.cumsum(cell_nnz)])
+    stored = cum_nnz[begin]
 
     def some(a, b):
+        # Process leaves [a, b) in sub-windows of <= together nonzeros so oversized leaves never blow up RAM!
+        if b - a == 1 and int(stored[b] - stored[a]) > together:
+            lo, hi = int(begin[a]), int(begin[b])
+            p_acc = np.zeros(X.shape[1], dtype=np.float64)
+            c_acc = np.zeros(X.shape[1], dtype=np.float64)
+            w_acc = np.zeros(X.shape[1], dtype=np.float64)
+            pos = lo
+            while pos < hi:
+                nxt = int(np.searchsorted(cum_nnz, cum_nnz[pos] + together, side="right")) - 1
+                nxt = min(max(nxt, pos + 1), hi)
+                rows = cells[pos:nxt]
+                part = X[rows].astype(np.float64)
+                p_acc += np.asarray(part.sum(axis=0)).ravel()
+                c_acc += np.asarray(depth[rows] @ part).ravel()
+                part.data **= 2
+                w_acc += np.asarray(part.sum(axis=0)).ravel()
+                pos = nxt
+            P[a], cross[a], W[a] = p_acc, c_acc, w_acc
+            return
         rows = cells[begin[a]:begin[b]]
-        part, pick = X[rows].astype(np.float64), lambda weight: sp.csr_matrix((weight, np.arange(len(rows)), begin[a:b + 1] - begin[a]), shape=(b - a, len(rows)))
+        part = X[rows].astype(np.float64)
+        pick = lambda weight: sp.csr_matrix((weight, np.arange(len(rows)), begin[a:b + 1] - begin[a]), shape=(b - a, len(rows)))
         P[a:b], cross[a:b] = (pick(np.ones(len(rows))) @ part).toarray(), (pick(depth[rows]) @ part).toarray()
         part.data **= 2
         W[a:b] = (pick(np.ones(len(rows))) @ part).toarray()
@@ -381,12 +418,15 @@ def lowest(cells: np.ndarray, start: np.ndarray, stop: np.ndarray, key: np.ndarr
     return np.concatenate([cells[a:b] if k >= b - a else cells[a:b][np.argpartition(key[cells[a:b]], k - 1)[:k]] if k > 0 else cells[:0] for a, b, k in zip(start, stop, keep)])
 
 
-def summed(X, group: np.ndarray, groups: int, rows: np.ndarray | None = None):
+def summed(X, group: np.ndarray, groups: int, rows: np.ndarray | None = None, presorted: bool = False):
     """Sums of the rows of X (or of those listed), group by group; sparse."""
     rows = np.arange(X.shape[0]) if rows is None else rows
-    order = np.argsort(group, kind="stable")
+    r_ord = rows if presorted else rows[np.argsort(group, kind="stable")]
     begin = np.concatenate([[0], np.cumsum(np.bincount(group, minlength=groups))])
-    return sp.csr_matrix((np.ones(len(rows), dtype=X.dtype), rows[order].astype(X.indices.dtype), begin.astype(X.indptr.dtype)), shape=(groups, X.shape[0])) @ X       # types as in X, or X would be copied
+    if isinstance(X, CompactCSR):
+        sub = X.gather_csr(r_ord)
+        return sp.csr_matrix((np.ones(len(r_ord), dtype=sub.dtype), np.arange(len(r_ord), dtype=sub.indices.dtype), begin.astype(sub.indptr.dtype)), shape=(groups, len(r_ord))) @ sub
+    return sp.csr_matrix((np.ones(len(r_ord), dtype=X.dtype), r_ord.astype(X.indices.dtype), begin.astype(X.indptr.dtype)), shape=(groups, X.shape[0])) @ X       # types as in X, or X would be copied
 
 
 class States:
@@ -416,6 +456,7 @@ class States:
         self.references, self.sets = references, len(references.numbers)
         cells, self.genes = lots(X, threads)
         self.key = anew(cells, seed, look)
+        self._row_nnz = np.diff(X.indptr)
 
     def table(self, v: int, fair: bool = True, references: References | None = None) -> Table:
         """The counts of community v; fair: of the cells that the leaves were made from, after both sides of the contrast have been brought to the same distributions of cells and counts per
@@ -431,22 +472,121 @@ class States:
             T = np.bincount(who, self.depth[rows], D)
             some = T > 0
             share[some] = np.minimum(alike(T[some], self.x[some], self.X0[some]) / T[some], 1.0)
-        C, profile, held, where = np.zeros((D, G)), np.zeros((L, G), dtype=np.float32), np.zeros((L, D)), self.place[rows] - first
-        for a in range(0, L, 8):                                     # so many leaves at a time: memory only
+        C, where = np.zeros((D, G)), self.place[rows] - first
+        win_cap = 2 ** 21
+        row_nnz = self._row_nnz
+        if not fair:
+            # Unthinned full-community fast path (genes()): profile == self.P[first:first+L], stream donor sums directly into C!
+            profile = self.P[first : first + L].astype(np.float32)
+            held = np.bincount(where * D + who, self.depth[rows], L * D).reshape(L, D)
+            if len(rows) > 0:
+                c_nnz = row_nnz[rows]
+                cum = np.concatenate([[0], np.cumsum(c_nnz)])
+                pos = 0
+                n_r = len(rows)
+                while pos < n_r:
+                    nxt = int(np.searchsorted(cum, cum[pos] + win_cap, side="right")) - 1
+                    nxt = min(max(nxt, pos + 1), n_r)
+                    Y = summed(self.X, who[pos:nxt], D, rows[pos:nxt], presorted=True)
+                    Y.data = Y.data.astype(np.float64, copy=False)
+                    for d_i in np.flatnonzero(np.diff(Y.indptr) > 0):
+                        y0, y1 = int(Y.indptr[d_i]), int(Y.indptr[d_i + 1])
+                        C[d_i, Y.indices[y0:y1]] += Y.data[y0:y1]
+                    pos = nxt
+            leaves = slice(first, first + L)
+            return Table(C, profile, held, self.P[leaves].sum(axis=0), self.W[leaves].sum(axis=0), self.X0, self.x, self.references if references is None else references, self.genes)
+
+        profile, held = np.zeros((L, G), dtype=np.float32), np.zeros((L, D))
+        thin_any = share.min() < 1.0
+        for a in range(0, L, 8):                                     # so many leaves at a time: windowed <= 2^21 nnz, direct into C!
             now, l = (where >= a) & (where < a + 8), min(8, L - a)
+            r_now = rows[now]
+            if len(r_now) == 0:
+                continue
             both = (where[now] - a) * D + who[now]
-            Y = summed(self.X, both, l * D, rows[now])                          # counts of every leaf and donor
-            Y.data = Y.data.astype(np.float64)                                  # Y.astype would sort them first
-            if share.min() < 1:
-                numbers = np.zeros(l * D, dtype=np.uint64)
-                np.add.at(numbers, both, self.key[rows[now]])
-                row = np.repeat(np.arange(l * D), np.diff(Y.indptr))
-                p = np.tile(share, l)[row]
-                cut = np.flatnonzero(p < 1 - 1e-9)
-                Y.data[cut] = kept(Y.data[cut], p[cut], uniform(mixed(numbers)[row[cut]], self.genes[Y.indices[cut]]))
-            held[a:a + l] = np.asarray(Y.sum(axis=1)).reshape(l, D)
-            C += summed(Y, np.tile(np.arange(D), l), D).toarray()
-            profile[a:a + l] = summed(Y, np.repeat(np.arange(l), D), l).toarray()
+            ord_b = np.argsort(both, kind="stable")
+            b_sorted = both[ord_b]
+            r_sorted = r_now[ord_b]
+            g_counts = np.bincount(b_sorted, minlength=l * D)
+            g_starts = np.concatenate([[0], np.cumsum(g_counts)])
+            active_g = np.flatnonzero(g_counts > 0)
+            if len(active_g) == 0:
+                continue
+            cell_nnz = row_nnz[r_sorted]
+            cum_nnz = np.concatenate([[0], np.cumsum(cell_nnz)])
+            g_nnz = cum_nnz[g_starts[active_g + 1]] - cum_nnz[g_starts[active_g]]
+            block_P = np.zeros((l, G), dtype=np.float64)
+
+            p_idx = 0
+            n_act = len(active_g)
+            while p_idx < n_act:
+                w_end = p_idx + 1
+                w_sum = int(g_nnz[p_idx])
+                while w_end < n_act and w_sum + int(g_nnz[w_end]) <= win_cap:
+                    w_sum += int(g_nnz[w_end])
+                    w_end += 1
+                wg = active_g[p_idx:w_end]
+                p_idx = w_end
+
+                if len(wg) == 1 and w_sum > win_cap:
+                    gid = int(wg[0])
+                    lo, hi = int(g_starts[gid]), int(g_starts[gid + 1])
+                    lf_loc, dn_loc = divmod(gid, D)
+                    acc = np.zeros(G, dtype=np.float64)
+                    pos = lo
+                    while pos < hi:
+                        nxt = int(np.searchsorted(cum_nnz, cum_nnz[pos] + win_cap, side="right")) - 1
+                        nxt = min(max(nxt, pos + 1), hi)
+                        sub = self.X[r_sorted[pos:nxt]].astype(np.float64)
+                        acc += np.asarray(sub.sum(axis=0)).ravel()
+                        pos = nxt
+                    nz_c = np.flatnonzero(acc)
+                    if len(nz_c) > 0:
+                        vals = acc[nz_c]
+                        if thin_any and share[dn_loc] < 1.0 - 1e-9:
+                            num_g = np.sum(self.key[r_sorted[lo:hi]], dtype=np.uint64)
+                            h_g = mixed(np.array([num_g], dtype=np.uint64))[0]
+                            vals = kept(vals, np.full(len(nz_c), share[dn_loc]), uniform(h_g, self.genes[nz_c]))
+                        held[a + lf_loc, dn_loc] = float(vals.sum())
+                        C[dn_loc, nz_c] += vals
+                        block_P[lf_loc, nz_c] += vals
+                    continue
+
+                s_lo, s_hi = int(g_starts[wg[0]]), int(g_starts[wg[-1] + 1])
+                if len(wg) == (int(wg[-1]) - int(wg[0]) + 1):
+                    w_rows = r_sorted[s_lo:s_hi]
+                    w_grp = b_sorted[s_lo:s_hi] - int(wg[0])
+                    n_wg = len(wg)
+                    wg_ids = wg
+                else:
+                    parts_r = [r_sorted[g_starts[g]:g_starts[g + 1]] for g in wg]
+                    w_rows = np.concatenate(parts_r)
+                    w_grp = np.repeat(np.arange(len(wg), dtype=np.int64), g_counts[wg])
+                    n_wg = len(wg)
+                    wg_ids = wg
+                Y = summed(self.X, w_grp, n_wg, w_rows, presorted=True)
+                Y.data = Y.data.astype(np.float64)
+                if thin_any:
+                    numbers = np.zeros(n_wg, dtype=np.uint64)
+                    np.add.at(numbers, w_grp, self.key[w_rows])
+                    row_i = np.repeat(np.arange(n_wg), np.diff(Y.indptr))
+                    p_w = share[wg_ids % D][row_i]
+                    cut = np.flatnonzero(p_w < 1.0 - 1e-9)
+                    if len(cut) > 0:
+                        Y.data[cut] = kept(Y.data[cut], p_w[cut], uniform(mixed(numbers)[row_i[cut]], self.genes[Y.indices[cut]]))
+                rs_y = np.asarray(Y.sum(axis=1)).ravel()
+                lf_ids, dn_ids = np.divmod(wg_ids, D)
+                held[a + lf_ids, dn_ids] = rs_y
+                if Y.nnz > 0:
+                    yc = summed(Y, dn_ids, D)
+                    for d_i in np.flatnonzero(np.diff(yc.indptr) > 0):
+                        y0, y1 = int(yc.indptr[d_i]), int(yc.indptr[d_i + 1])
+                        C[d_i, yc.indices[y0:y1]] += yc.data[y0:y1]
+                    yp = summed(Y, lf_ids, l)
+                    for l_i in np.flatnonzero(np.diff(yp.indptr) > 0):
+                        y0, y1 = int(yp.indptr[l_i]), int(yp.indptr[l_i + 1])
+                        block_P[l_i, yp.indices[y0:y1]] += yp.data[y0:y1]
+            profile[a:a + l] = block_P.astype(np.float32)
         leaves = slice(first, first + L)
         return Table(C, profile, held, self.P[leaves].sum(axis=0), self.W[leaves].sum(axis=0), self.X0, self.x, self.references if references is None else references, self.genes)
 
@@ -460,8 +600,11 @@ class States:
             if t.sets:
                 out[:, v], size[v] = t.statistics(), t.size()
 
-        with worker_pool(self.threads) as pool:
-            list(pool.map(one, range(nodes)))
+        # Memory-budget concurrent Table builders (<= 512 MB live dense tables -> full threads on medium cohorts, bounded HWM on 1.26M!)
+        _live_s = max(1, min(self.threads, (512 * 1024 * 1024) // max(len(self.x) * self.X.shape[1] * 8, 1)))
+        with worker_pool(_live_s) as pool:
+            for _ in bounded_map(pool, _live_s, one, range(nodes)):
+                pass
         return out, size
 
 
@@ -543,10 +686,15 @@ def shared_noise(merges: np.ndarray, stop: np.ndarray, lbf: np.ndarray) -> np.nd
     return power
 
 
-def in_rows(X) -> sp.csr_matrix:
-    """The counts, cells x genes, in memory and by cell, canonical, without stored zeros, and wide enough to sum without overflow."""
+def in_rows(X):
+    """The counts, cells x genes, canonical, without stored zeros, and wide enough to sum without overflow (CompactCSR for backed inputs)."""
+    if isinstance(X, CompactCSR):
+        return X
     copied = False
-    if not sp.issparse(X) and not isinstance(X, np.ndarray):         # on disk
+    if not sp.issparse(X) and not isinstance(X, np.ndarray):         # backed on disk -> single-pass 1-byte CompactCSR!
+        packed, is_nc, _ = CompactCSR.ingest_backed(X)
+        if not is_nc and packed is not None:
+            return packed
         X = sp.vstack([sp.csr_matrix(X[i:i + 2 ** 14]) for i in range(0, X.shape[0], 2 ** 14)], format="csr")
         copied = True
     elif not sp.isspmatrix_csr(X):
@@ -713,10 +861,12 @@ class StateTest:
             t = states.table(nodes[i], fair=False, references=gene_refs)
             return i, t.genes, *(t.likelihood(every) if t.sets else (None, None))
 
-        def results(which, every):
-            with worker_pool(states.threads) as pool:
-                for a in range(0, len(which), states.threads):       # so many at a time: memory only
-                    yield from (r for r in pool.map(lambda i: judged(i, every), which[a:a + states.threads]) if r[3] is not None)
+        def results(which, every, live: int | None = None):
+            cap = states.threads if live is None else max(1, min(states.threads, int(live)))
+            with worker_pool(cap) as pool:
+                for r in bounded_map(pool, cap, lambda i: judged(i, every), which):
+                    if r[3] is not None:
+                        yield r
 
         for i, g, b, s in results(np.arange(len(nodes)), False):
             lfc[i, g], alone[i, g], tested[i, g] = b, s[0], True
@@ -735,7 +885,9 @@ class StateTest:
         share = share[keep].astype(np.float32)
         pos = {int(idx): k for k, idx in enumerate(keep)}
         odds, best, at = (np.zeros((1 + gene_sets, len(some)), dtype=a) for a in (np.float32, np.float32, np.int16))
-        for i, g, _, s in results(keep, True):
+        # Memory-budget concurrent every=True contrast tensors (~256 MB cap -> parallel on medium cohorts, bounded on 1.26M!)
+        _live_g = max(1, min(states.threads, (256 * 1024 * 1024) // max((1 + gene_sets) * len(some) * 4, 1)))
+        for i, g, _, s in results(keep, True, live=_live_g):
             k = pos[int(i)]
             part, j = share[k] * np.exp(np.minimum(s, 60)), np.searchsorted(some, g)
             odds += share[k]

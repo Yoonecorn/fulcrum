@@ -1,4 +1,4 @@
-# Fulcrum (v0.15.0)
+# Fulcrum (v0.16.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/fulcrum/blob/main/paper/FULCRUM.pdf) *(the paper covers v0.12.0; later changes are in [CHANGELOG.md](CHANGELOG.md) and [docs/DEPTH_AND_EXPRESSION.md](docs/DEPTH_AND_EXPRESSION.md))*
 
@@ -12,7 +12,35 @@ Fulcrum asks two questions of every region of a single-cell manifold: did these 
 
 It handles real clinical designs: multiple covariates, splines, 3+ level omnibus tests, arbitrary linear contrasts, and repeated biopsies or timepoints via `block_key`.
 
-## What's new in v0.15.0
+## What's new in v0.16.0
+
+- **Zero-disk 1-byte `CompactCSR` & single-pass backed HDF5 ingest (`_packed.py`, `api.py`):** Packs positive integer UMI counts 1–8 and their column gaps losslessly into 1 byte per nonzero in flat in-memory NumPy arrays, with typed escape arrays for larger counts. Runs with zero temporary files, zero `mmap`, and 100% portability across Linux, macOS, and Windows while reading backed `.h5ad` files (`backed="r"`) in a single pass.
+- **3.45–5.85× lower peak RAM at 1.26 million cells — finishes inside a hard 8 GiB limit:** On real Perez 2022 1.26M (16 physical CPU cores on separate Modal containers, 1.00B nonzeros, 901 leaves), backed mode cuts peak `VmHWM` **31.71 → 9.20 GiB** (**3.45×** less RAM vs v0.15.0 in-memory; 42.9 min, zero temp files) while in-memory mode drops **31.71 → 26.42 GiB** (**1.20×** less RAM; 31.9 → 29.0 min), matching identically on all **7,836** distinct DE genes (100.0% state, 71.68% DA; full float SHA differs across separate containers; the earlier v0.15.0 note's 10,238 counted gene-community rows rather than distinct genes). On 8 virtual CPUs (Spot), synthetic 1.26M drops **38.64 → 6.60 GiB** (**5.85×**) and **finishes inside a hard 8 GiB cgroup limit with 0 swap and 0 temp files at 6.87 GiB** (v0.15.0 was not run under the 8 GiB limit; it used 38.64 GiB unconstrained).
+- **Non-materializing depth equalization & windowed expression (`depth.py`, `expression.py`):** Eliminates the `+15 GiB` `reduceat` copy spike and discarded calibration buffers, streams `States.table()` in `<= 2^21`-nonzero windows, memory-budgets concurrent dense-table pools, and cuts peak RAM **2.2–2.7×** across 500k, Wilk 44k, and Kong 46k while speeding up 500k in-memory **1.7–2.7×** (53.9 s vs 145.4 s paired, 93–152 s across v0.15.0 repeats) and Kong in-memory **1.40×** (100.4 → 71.9 s).
+- **Bit-exact parity in 7 of 8 cohorts & honest trades:** Matches v0.15.0 bit-for-bit (identical SHA-256) across all 7 paired Spot cohorts (3.9k–1.26M cells), all 1,365 numerical values across 7 open verification suites (0 diffs), and 55.2k CPU==CUDA parity (0 flips, 30/30 genes; 230 passed / 4 skipped CUDA CPU tests and 27/27 L4 CUDA tests pass); on Perez 1.26M across 3 separate containers, all 7,836 DE genes, 901 leaves, 71.68% DA, and 100.0% state match identically while full float SHA differs slightly. Honest trades: backed 1-byte unpacking adds 9%–34% wall time on 1.26M backed runs (and small single-run backed differences on Kang 58.6 → 64.0 s and Wilk 94.4 → 94.8 s) in exchange for 3.45–5.85× less RAM, and Smart-seq2 mouse muscle (`TMS 3.9k`, where 72% of counts exceed 8 and hit the escape arrays) uses slightly more RAM (1.11 → 1.33 GiB backed; 1.16 → 1.35 GiB in-mem) and time (17.4 → 23.3 s in-mem, 20.8 → 22.5 s backed).
+
+![Fulcrum v0.16.0 zero-disk memory and parity summary](figures/fig6_v0160_memory.png)
+
+### Zero-disk memory & wall-clock scaling (v0.15.0 vs v0.16.0, identical hardware per block)
+
+| Cohort & hardware block | Mode | v0.15.0 Peak RAM | v0.16.0 Peak RAM | v0.15.0 Wall | v0.16.0 Wall | Output parity |
+|---|---|---:|---:|---:|---:|---|
+| Real Perez 2022 1.26M backed (16 CPU cores, separate containers) | backed vs v0.15.0 in-mem | 31.71 GiB | **9.20 GiB** | 1914.62 s | 2574.87 s | Same 7,836 DE genes* |
+| Real Perez 2022 1.26M in-memory (16 CPU cores, separate containers) | in-memory CSR | 31.71 GiB | **26.42 GiB** | 1914.62 s | **1737.42 s** | Same 7,836 DE genes* |
+| 1.26M 10x-clustered 60 GiB (8 vCPU Spot, 1.01B nnz) | backed (`"r"`) | 38.64 GiB | **6.60 GiB** | 600.80 s | 657.39 s | 100% bit-exact SHA |
+| 1.26M 10x-clustered hard 8 GiB cap (8 vCPU Spot, 0 swap) | backed (`"r"`) | not run (38.64 GiB no limit) | **6.87 GiB** | not run | 697.00 s | Finished inside 8 GiB |
+| 1.26M unclustered worst-case (8 vCPU Spot, 60 GiB) | backed (`"r"`) | 39.21 GiB | **7.99 GiB** | 596.65 s | 719.19 s | 100% bit-exact SHA |
+| 500k cells (8 vCPU Spot, 150M nnz, 3× depth) | backed / in-mem | 7.64 / 7.68 GiB | **3.01** / **3.59 GiB** | 69.52 / 145.43 s | **64.49** / **53.90 s** | 100% bit-exact SHA |
+| Wilk 2020 PBMC 44k (4 vCPU Spot, refitted PCA) | backed / in-mem | 4.80 / 4.79 GiB | **2.16** / **1.82 GiB** | 94.35 / 103.36 s | 94.78 / **97.43 s** | 100% bit-exact SHA |
+| Kong 2023 IBD 46k (4 vCPU Spot, refitted PCA) | backed / in-mem | 4.11 / 4.53 GiB | **1.55** / **2.56 GiB** | 88.68 / 100.35 s | **76.00** / **71.93 s** | 100% bit-exact SHA |
+| Kang 2018 PBMC 25k (4 vCPU Spot) | backed / in-mem | 1.29 / 1.26 GiB | **1.08** / **1.05 GiB** | 58.59 / 64.23 s | 64.01 / **61.93 s** | 100% bit-exact SHA |
+| TMS 3.9k Smart-seq2 (4 vCPU Spot, 72% counts > 8) | backed / in-mem | 1.11 / 1.16 GiB | 1.33 / 1.35 GiB | 20.77 / 17.39 s | 22.45 / 23.27 s | 100% bit-exact SHA |
+
+*On Perez 2022 1.26M across 3 separate containers, v0.15.0 was run in-memory only; all 3 runs matched identically on 7,836 distinct DE genes, 901 leaves, 71.68% DA, and 100.0% state while full float SHA differed slightly. All Spot rows are single-run paired measurements (earlier v0.15.0 repeats varied 0.64–1.49× in wall time).*
+
+<details><summary>Earlier releases (v0.15.0 – v0.7.0)</summary>
+
+### What's new in v0.15.0
 
 - **Deterministic Fixed-Tree `T_0` exchangeable looks (`quantize.py`, `api.py`):** Builds one deterministic label-blind quantization tree `T_0` and streams each equal-depth look onto `T_0` via `reproject_onto_manifold()` (bit-exact on CPU and CUDA). Cuts 5-seed with-counts abundance flip rates **1.8–6×** on 4 of 5 tested cohorts — Stephenson 2021 (59,873 cells: 6.49% → **1.09%**), Kang 2018 (L4: 21.1% → **3.49%**; 4-CPU Spot: 19.8% → **3.00%**), Hagai 2018 (24.2% → **8.26%**), and Wilk 2020 refitted PCA (26.3% → **15.0%**) — while speeding two-group raw-count runs **1.1–2.1×** (Wilk on its published PCA rose 51.5% → 64.0% DA and 3.1% → 28.4% state).
 - **Multi-group (`q >= 2`) equal-depth protection (`depth.py`, `api.py`):** Extends equal-depth and equal-cell-count matching to arbitrary multi-group (`q >= 1`) designs via scale-normalized, `GL(q)`-invariant orthogonal subspace coupling, eliminating 3-group unequal-depth false alarms from **24/24** (44,373 cells in v0.14.0) to **0/24** (**0** cells) on both `(1×, 1×, 3×)` and `(1×, 2×, 4×)` recomputed-PCA nulls (and 1/20 = 5.0% nominal DA, 0/20 state on paired 5-vs-5 Kong 2-group 3× splits).
@@ -21,7 +49,7 @@ It handles real clinical designs: multiple covariates, splines, 3+ level omnibus
 
 ![Fulcrum v0.15.0 frontier summary](figures/fig5_v0150_frontier.png)
 
-<details><summary>Earlier releases (v0.14.0 – v0.7.0)</summary>
+
 
 ### What's new in v0.14.0
 
@@ -296,11 +324,11 @@ Fulcrum exposes zero dataset-specific tuning knobs. Fixed conventions in `src/fu
 
 | Module | Fixed constants | Role |
 |---|---|---|
-| `quantize.py` | Harmonic `effective_depth` (`card(S) > D/2`); `min(1/n_eff_donor, 0.5)`; top min(3, k_act) axes; 256 bins (≥ 3 occupied per child); 7-start EM; var floor `1e-6`; `lp >= -50`; GPU N ≥ 50k | Stray- & deep-minority-safe leaves (7 of 25 tracked) |
+| `quantize.py` | Harmonic `effective_depth` (`card(S) > D/2`); `min(1/n_eff_donor, 0.5)`; top min(3, k_act) axes; 256 bins (≥ 3 occupied per child); 7-start EM; relative var floor `1e-6` (`1e-12` absolute); `lp >= -50`; GPU N ≥ 50k | Stray- & deep-minority-safe leaves (7 of 25 tracked) |
 | `wfr.py` | Two-pass KL-UOT (`n_passes = 2`, tol 1e-6); coherence `r_pair` (`q25`, `0.5*d_intra`, `2*r_pair`, `4*global_iso`, `0.1*tau`); `dm_counts >= 4`; ±1.5 clip; 64-peer | Pairwise Fréchet alignment (6 of 25 tracked) |
 | `gauge.py`, `glmm.py` | Cauchy floor `0.25*se_med^2`, 0.5 breakdown, zero-leaf pruning; thin-SVD PQL (tol 1e-10, 500 cap, damp 0.5), `eta` in [-12, 18], `sigma2_0` in [0, 4], lev ≤ 0.90 | Compositional gauge & nuisance NB-GLMM (3 of 25 tracked) |
 | `multires.py` | `LOG_EFFECT_VAR = 1.0`; 4-scale Wakefield `(0.0625, 0.25, 1.0, 4.0)`; prior `(1 - 1/M)/log(M)`; Webb-6 (`±sqrt(0.5, 1, 1.5)`); `0.1 × τ_comp`; 0.9 clamp; adaptive Wilson stop (32,768 cap); 15-pt SURE; tiling | Multi-resolution community inference (2 of 25 tracked) |
-| `depth.py`, `expression.py`, `looks.py` | Effect sizes 1 & 1/4; changed-gene prior G^(-1/2); 4 looks; log scale; [full list & sensitivity](docs/DEPTH_AND_EXPRESSION.md#what-is-fixed) | Equal depth & hierarchical expression (4 of 25 tracked) |
+| `_packed.py`, `depth.py`, `expression.py`, `looks.py` | Effect sizes 1 & 1/4; changed-gene prior G^(-1/2); 4 looks; log scale; [full list & sensitivity](docs/DEPTH_AND_EXPRESSION.md#what-is-fixed) | Equal depth & hierarchical expression (4 of 25 tracked) |
 | `calibration.py`, `intrinsic.py` | Exact orbit `p_min`; 36-pt GCV; NB zero-truncation exposure debiasing (`it <= 1`); cross-gene median-pooled Hall (1992) gene `t` | Omnibus calibration & linear fallback (3 of 25 tracked) |
 
 </details>
@@ -313,7 +341,7 @@ See [`CITATION.cff`](CITATION.cff), or use:
 @software{tarashansky2026fulcrum,
   author  = {Tarashansky, Alexander},
   title   = {Fulcrum: Zero-Tuning Continuous Manifold Differential Abundance and Transcriptional State-Shift Inference},
-  version = {0.15.0},
+  version = {0.16.0},
   year    = {2026},
   url     = {https://github.com/openevidence/fulcrum}
 }

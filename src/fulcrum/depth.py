@@ -10,6 +10,7 @@ In the same way both sides get the same numbers of cells per donor: populations 
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 from functools import lru_cache
 
 import numpy as np
@@ -17,7 +18,8 @@ import scipy.sparse as sp
 from scipy.special import ndtri
 
 from .glmm import nuisance_basis
-from .quantize import worker_pool
+from ._packed import CompactCSR, _ChunkBuilder, _delta_dtype, pack_csr_arrays
+from .quantize import bounded_map, worker_pool
 
 PIECES, LEAST = 2 ** 6, 2 ** 20   # pieces of work, and entries in one at least: run time and memory only
 ENOUGH = 2 ** 16                 # cells from which the map is learnt, several times as many as there are genes: run time only
@@ -27,19 +29,67 @@ MANY = 2 ** 6                    # molecules from which on a binomial law is rea
 TOGETHER = 2 ** 12               # cells at a time: run time and memory only
 ROUNDS = 30                      # at most, to find how much is left out, or how depth enters the embedding: accuracy only
 SHALLOW = 1.0                    # percentile of the depths of the cells at which it is asked of what kind they are
+_COMPACT_LOOKS: ContextVar[bool] = ContextVar("_COMPACT_LOOKS", default=False)
 
 
-def totals(X, of=lambda x: x) -> np.ndarray:
-    """Counts per cell (X.sum would first convert a copy of all counts), or the sums of something else made of them."""
-    out, some = np.zeros(X.shape[0]), np.diff(X.indptr) > 0
-    if some.any():
-        out[some] = np.add.reduceat(of(X.data), X.indptr[:-1][some], dtype=np.float64)
+def _row_chunks(X, max_nnz: int = 2 ** 20):
+    """Yield (i, j) row slices whose nonzeros stay within max_nnz (always advancing >= 1 row)."""
+    N = int(X.shape[0])
+    indptr = X.indptr
+    i = 0
+    while i < N:
+        target = int(indptr[i]) + max_nnz
+        j = int(np.searchsorted(indptr, target, side="right")) - 1
+        if j <= i:
+            j = i + 1
+        yield i, min(j, N)
+        i = j
+
+
+def totals(X, of=None) -> np.ndarray:
+    """Counts per cell (chunked to avoid full-matrix float64 reduceat spikes), or sums of of(x)."""
+    if isinstance(X, CompactCSR) and of is None:
+        return X.row_totals.copy()
+    out = np.zeros(X.shape[0], dtype=np.float64)
+    if X.nnz == 0:
+        return out
+    fn = (lambda x: x) if of is None else of
+    for i, j in _row_chunks(X):
+        if isinstance(X, CompactCSR):
+            sub = X.slice_csr(i, j)
+            loc_ind, dat = sub.indptr, sub.data
+        else:
+            a, b = int(X.indptr[i]), int(X.indptr[j])
+            loc_ind = X.indptr[i : j + 1] - a
+            dat = X.data[a:b]
+        if len(dat) == 0:
+            continue
+        some = np.diff(loc_ind) > 0
+        if some.any():
+            out[i:j][some] = np.add.reduceat(fn(dat), loc_ind[:-1][some], dtype=np.float64)
     return out
 
 
 def wealth(X) -> np.ndarray:
-    """Counts and genes of every cell: what cells are filtered by."""
-    return np.stack([totals(X), totals(X, lambda x: (x > 0).astype(np.float32))])
+    """Counts and positive-gene counts of every cell, computed in bounded chunks (zero full-matrix copy)."""
+    if isinstance(X, CompactCSR):
+        return np.stack([X.row_totals.copy(), X.row_pos.astype(np.float64)])
+    N = int(X.shape[0])
+    out = np.zeros((2, N), dtype=np.float64)
+    if X.nnz == 0:
+        return out
+    for i, j in _row_chunks(X):
+        a, b = int(X.indptr[i]), int(X.indptr[j])
+        if b == a:
+            continue
+        loc_ind = X.indptr[i : j + 1] - a
+        dat = X.data[a:b]
+        some = np.diff(loc_ind) > 0
+        if some.any():
+            starts = loc_ind[:-1][some]
+            out[0, i:j][some] = np.add.reduceat(dat, starts, dtype=np.float64)
+            out[1, i:j][some] = np.add.reduceat((dat > 0).astype(np.int32), starts, dtype=np.float64)
+    return out
 
 
 def mixed(z: np.ndarray) -> np.ndarray:
@@ -50,10 +100,21 @@ def mixed(z: np.ndarray) -> np.ndarray:
 
 
 def lots(X, threads: int) -> tuple[np.ndarray, np.ndarray]:
-    """A number for every cell and every gene, made from the counts alone: for cells from the counts they hold, for genes from the cells they are in, and again for cells from their genes
-    (whole numbers modulo 2^64, so in any order the same). What is drawn at random by them (anew, uniform) belongs to a molecule, not to a place in the table: nothing hangs on the order of
-    the cells or of the genes."""
+    """A number for every cell and every gene, made from the counts alone (modulo 2^64, order-invariant)."""
     edge = np.unique(np.linspace(0, X.shape[0], X.shape[0] // TOGETHER + 2).astype(np.int64))
+    if isinstance(X, CompactCSR):
+        genes = mixed(X.raw_gene_sum)
+
+        def part_cells(k):
+            i, j = int(edge[k]), int(edge[k + 1])
+            sub = X.slice_csr(i, j)
+            if sub.nnz == 0:
+                return np.zeros(j - i, dtype=np.uint64)
+            u = sp.csr_matrix((sub.data.astype(np.uint64), sub.indices, sub.indptr), shape=sub.shape)
+            return mixed(u @ genes)
+
+        with worker_pool(threads) as pool:
+            return np.concatenate(list(pool.map(part_cells, range(len(edge) - 1)))), genes
 
     def part(k, of=lambda x: x):
         i, j = edge[k], edge[k + 1]
@@ -78,21 +139,41 @@ def uniform(cell: np.ndarray, gene: np.ndarray) -> np.ndarray:
 
 def kept(x: np.ndarray, p: np.ndarray, u: np.ndarray) -> np.ndarray:
     """How many of x molecules are kept if every one is with probability p: the quantile of the binomial law at u."""
-    n, most = x.astype(np.float64), p > 0.5
-    r, u = np.where(most, 1 - p, p), np.where(most, 1 - u, u)        # of the rarer kind, kept or left out, there are so many:
+    if len(x) == 0:
+        return x.copy()
+    # Exact IEEE-754 bit-identical fast-path for singleton counts (x == 1)
+    one = x == 1
+    if one.all():
+        most = p > 0.5
+        r = np.where(most, 1.0 - p, p)
+        u1 = np.where(most, 1.0 - u, u)
+        o1 = (u1 > (1.0 - r)).astype(np.float64)
+        return np.where(most, 1.0 - o1, o1).astype(x.dtype)
+    res = np.empty(len(x), dtype=x.dtype)
+    if one.any():
+        p1, u1_in = p[one], u[one]
+        most1 = p1 > 0.5
+        r1 = np.where(most1, 1.0 - p1, p1)
+        u1 = np.where(most1, 1.0 - u1_in, u1_in)
+        o1 = (u1 > (1.0 - r1)).astype(np.float64)
+        res[one] = np.where(most1, 1.0 - o1, o1).astype(x.dtype)
+    rest = ~one
+    xr, pr, ur = x[rest], p[rest], u[rest]
+    n, most = xr.astype(np.float64), pr > 0.5
+    r, u_e = np.where(most, 1 - pr, pr), np.where(most, 1 - ur, ur)        # of the rarer kind, kept or left out, there are so many:
     out, many = np.zeros(len(n)), n * r > MANY / 2
-    a, b, z = n[many], r[many], ndtri(u[many])
+    a, b, z = n[many], r[many], ndtri(u_e[many])
     out[many] = np.clip(np.rint(a * b + z * np.sqrt(a * b * (1 - b)) + (1 - 2 * b) * (z * z - 1) / 6), 0, a)       # Cornish and Fisher
     at = np.flatnonzero(~many)
-    n, r, u, k = n[at], r[at], u[at], 0
+    n, r, u_e, k = n[at], r[at], u_e[at], 0
     term = (1 - r) ** n
-    while len(go := np.flatnonzero((u > term) & (k < n))):
+    while len(go := np.flatnonzero((u_e > term) & (k < n))):
         k += 1
-        at, n, r, u, term = at[go], n[go], r[go], u[go] - term[go], term[go]
+        at, n, r, u_e, term = at[go], n[go], r[go], u_e[go] - term[go], term[go]
         term = term * (n - k + 1) / k * r / (1 - r)
         out[at] = k
-    return np.where(most, x - out, out).astype(x.dtype)
-
+    res[rest] = np.where(most, xr - out, out).astype(x.dtype)
+    return res
 
 def alike(size: np.ndarray, x: np.ndarray, X0: np.ndarray) -> np.ndarray:
     """The sizes (cells, depth) of the donors after all arms/axes of the contrast x (1-DOF or multi-DOF q >= 1) have been brought to the same distribution, as far as they differ by more than chance.
@@ -133,6 +214,8 @@ def alike(size: np.ndarray, x: np.ndarray, X0: np.ndarray) -> np.ndarray:
     col_scale = np.maximum(np.max(np.abs(Xa), axis=0), 1e-300)
     Xa_s = Xa / col_scale[None, :]
     Xt_ps = Xa_s - U @ (U.T @ Xa_s)
+    if float(np.max(np.abs(Xt_ps))) <= 1e-12:
+        return cur
     Qt, _ = nuisance_basis(Xt_ps, rtol=1e-10)
     q_eff = Qt.shape[1]
     df = len(cur) - U.shape[1] - q_eff
@@ -194,31 +277,48 @@ def means(A: np.ndarray, group: np.ndarray, groups: int, weight: np.ndarray | No
 
 
 class Logs:
-    """H = log(1 + scale x / depth) of counts X, cells x genes, CSR: products with it, without storing it. With a power, H = depth^power (log(1 + scale x / depth) - centre): places may spread the
-    more, the more deeply a cell was sequenced, as Pearson's residuals do (power 1/2 for all but the highest genes) and counts that were not normalised. centre: the mean of every gene."""
+    """H = log(1 + scale x / depth) of counts X, cells x genes, CSR or CompactCSR: products with it, without storing it."""
 
     def __init__(self, X, scale: float, threads: int, keep: bool = False, power: float = 0.0, centre: np.ndarray | None = None):
         self.X, self.depth, self.scale, self.threads, self.kept = X, np.maximum(totals(X), 1.0), scale, threads, {} if keep else None
-        edge = np.searchsorted(X.indptr, np.linspace(0, X.indptr[-1], int(np.clip(X.indptr[-1] // LEAST, 1, PIECES)) + 1))
+        n_pieces = max(int(X.indptr[-1] // LEAST), 1)
+        edge = np.searchsorted(X.indptr, np.linspace(0, X.indptr[-1], n_pieces + 1))
         edge[0], edge[-1] = 0, X.shape[0]
         self.pieces = [(int(i), int(j)) for i, j in zip(edge[:-1], edge[1:]) if j > i]
         self.power, self.lift = power, self.depth ** power
         if power:
             self.centre = np.sum(self.over(lambda k: np.asarray(self.piece(k).sum(axis=0)).ravel()), axis=0) / self.lift.sum() if centre is None else centre
 
-    def rows(self, i: int, j: int, data: np.ndarray | None = None, depth: np.ndarray | None = None):
+    def _raw_slice(self, i: int, j: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return (data, indices, 0-based indptr) for rows [i, j) from either CSR or CompactCSR."""
+        if isinstance(self.X, CompactCSR):
+            sub = self.X.slice_csr(i, j)
+            return sub.data, sub.indices, sub.indptr
+        a, b = int(self.X.indptr[i]), int(self.X.indptr[j])
+        return self.X.data[a:b], self.X.indices[a:b], self.X.indptr[i : j + 1] - a
+
+    def rows(self, i: int, j: int, data: np.ndarray | None = None, depth: np.ndarray | None = None, indices: np.ndarray | None = None, indptr: np.ndarray | None = None):
         """H of cells i to j, or of the same cells with other counts; the genes not centred."""
-        a, b, n, depth = self.X.indptr[i], self.X.indptr[j], np.diff(self.X.indptr[i:j + 1]), self.depth[i:j] if depth is None else depth
+        if indices is None or indptr is None or data is None:
+            r_dat, r_idx, r_ind = self._raw_slice(i, j)
+            if data is None:
+                data = r_dat
+            if indices is None:
+                indices = r_idx
+            if indptr is None:
+                indptr = r_ind
+        n = np.diff(indptr)
+        depth = self.depth[i:j] if depth is None else depth
         h = np.repeat((self.scale / depth).astype(np.float32), n)
-        h *= self.X.data[a:b] if data is None else data
+        h *= data
         np.log1p(h, out=h)
         if self.power:
             h *= np.repeat((depth ** self.power).astype(np.float32), n)
-        return sp.csr_matrix((h, self.X.indices[a:b], self.X.indptr[i:j + 1] - a), shape=(j - i, self.X.shape[1]))
+        return sp.csr_matrix((h, indices, indptr), shape=(j - i, self.X.shape[1]))
 
     def over(self, work) -> list:
         with worker_pool(self.threads) as pool:
-            return list(pool.map(work, range(len(self.pieces))))
+            return list(bounded_map(pool, self.threads, work, range(len(self.pieces))))
 
     def piece(self, k: int):
         """H of piece k: made anew every time, or once and kept (few cells, many products)."""
@@ -242,41 +342,185 @@ class Logs:
         """H'R"""
         out = np.zeros((self.X.shape[1], R.shape[1]), dtype=R.dtype)
         with worker_pool(self.threads) as pool:
-            for part in pool.map(lambda k: self.piece(k).T @ R[slice(*self.pieces[k])], range(len(self.pieces))):
+            for part in bounded_map(pool, self.threads, lambda k: self.piece(k).T @ R[slice(*self.pieces[k])], range(len(self.pieces))):
                 out += part
         return out - np.outer(self.centre, self.lift @ R).astype(out.dtype) if self.power else out
 
-    def with_fewer(self, share: np.ndarray, cells: np.ndarray, genes: np.ndarray, B: np.ndarray | None = None, weight: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
-        """Every molecule of cell c kept with probability share[c], at random by the numbers of cells and genes. The counts x' that remain; by how much the cell moves, (H' - H) B; and
-        its noise, summed over the genes with these weights: what H and H' have in common, and that of H' (0 for cells that keep all). A count x is Poisson, so its logarithm has
-        noise of variance x d(x)^2, d(x) = h(x) - h(x - 1) what its last molecule adds; and of x' molecules that are in both x' d(x) d'(x') is in common. Without B: the counts alone."""
-        counts, step, noise = self.X.data.copy(), None if B is None else np.zeros((self.X.shape[0], B.shape[1])), np.zeros((self.X.shape[0], 2))
+    def with_fewer(
+        self,
+        share: np.ndarray,
+        cells: np.ndarray,
+        genes: np.ndarray,
+        B: np.ndarray | None = None,
+        weight: np.ndarray | None = None,
+        mode: str = "counts",
+    ):
+        """Thin molecules by share[c] per cell.
 
-        def one(k):
+        mode:
+          - "counts": legacy flat X.data-shaped array (for backward-compatible direct callers on CSR)
+          - "none":   compute only (None, step, noise) with zero full-matrix copy
+          - "wealth": compute only (wealth_2xN, step, noise) with zero full-matrix copy
+          - "packed": stream zero-stripped thinned chunks into a CompactCSR (~1.2 B/nnz) with zero CSR copy!
+        """
+        N, G = int(self.X.shape[0]), int(self.X.shape[1])
+        step = None if B is None else np.zeros((N, B.shape[1]), dtype=np.float64)
+        noise = np.zeros((N, 2), dtype=np.float64)
+
+        if mode == "counts":
+            if isinstance(self.X, CompactCSR):
+                # Materialize into CompactCSR when X is already CompactCSR
+                mode = "packed"
+            else:
+                counts = self.X.data.copy()
+                def one_c(k):
+                    i, j = self.pieces[k]
+                    a, b = int(self.X.indptr[i]), int(self.X.indptr[j])
+                    loc_ind = self.X.indptr[i : j + 1] - a
+                    cell = np.repeat(np.arange(i, j), np.diff(loc_ind))
+                    cut = np.flatnonzero(share[cell] < 1)
+                    if len(cut) == 0:
+                        return
+                    data, at, gene = counts[a:b], cell[cut], self.X.indices[a:b][cut]
+                    data[cut] = kept(data[cut], share[at], uniform(cells[at], genes[gene]))
+                    if B is None:
+                        return
+                    depth = np.maximum(np.bincount(cell - i, data, j - i), 1.0)
+                    change = self.rows(i, j, data, depth, self.X.indices[a:b], loc_ind)
+                    change.data -= self.rows(i, j, self.X.data[a:b], None, self.X.indices[a:b], loc_ind).data
+                    step[i:j], lift = change @ B, depth ** self.power
+                    if self.power:
+                        step[i:j] -= np.outer(lift - self.lift[i:j], self.centre @ B)
+                    last = lambda x, add: np.log1p(add / (1 + add * (x - 1)))
+                    new = np.where(data[cut] > 0, last(np.maximum(data[cut], 1), (self.scale / depth)[at - i]), 0.0) * lift[at - i]
+                    orig = self.X.data[a:b][cut]
+                    old_step = np.where(orig > 0, last(np.maximum(orig, 1), (self.scale / self.depth)[at]), 0.0) * self.lift[at]
+                    for q, old in enumerate((old_step, new)):
+                        noise[i:j, q] = np.bincount(at - i, weight[gene] * data[cut] * old * new, j - i)
+                self.over(one_c)
+                return counts, step, noise
+
+        w_out = np.zeros((2, N), dtype=np.float64) if mode == "wealth" else None
+        ones_g = np.ones(G, dtype=np.uint64) if mode == "packed" else None
+
+        def one_stream(k):
             i, j = self.pieces[k]
-            a, b = self.X.indptr[i], self.X.indptr[j]
-            cell = np.repeat(np.arange(i, j), np.diff(self.X.indptr[i:j + 1]))
+            m = j - i
+            orig_data, loc_idx, loc_ind = self._raw_slice(i, j)
+            lens = np.diff(loc_ind)
+            cell = np.repeat(np.arange(i, j), lens)
             cut = np.flatnonzero(share[cell] < 1)
             if len(cut) == 0:
-                return
-            data, at, gene = counts[a:b], cell[cut], self.X.indices[a:b][cut]
-            data[cut] = kept(data[cut], share[at], uniform(cells[at], genes[gene]))
-            if B is None:
-                return
-            depth = np.maximum(np.bincount(cell - i, data, j - i), 1.0)
-            change = self.rows(i, j, data, depth)
-            change.data -= self.rows(i, j).data
-            step[i:j], lift = change @ B, depth ** self.power
-            if self.power:
-                step[i:j] -= np.outer(lift - self.lift[i:j], self.centre @ B)
-            last = lambda x, add: np.log1p(add / (1 + add * (x - 1)))
-            new = np.where(data[cut] > 0, last(np.maximum(data[cut], 1), (self.scale / depth)[at - i]), 0.0) * lift[at - i]
-            orig = self.X.data[a:b][cut]
-            old_step = np.where(orig > 0, last(np.maximum(orig, 1), (self.scale / self.depth)[at]), 0.0) * self.lift[at]
-            for q, old in enumerate((old_step, new)):
-                noise[i:j, q] = np.bincount(at - i, weight[gene] * data[cut] * old * new, j - i)
-        self.over(one)
-        return counts, step, noise
+                thinned = orig_data
+            else:
+                thinned = orig_data.copy()
+                at, gene = cell[cut], loc_idx[cut]
+                thinned[cut] = kept(thinned[cut], share[at], uniform(cells[at], genes[gene]))
+                if B is not None:
+                    depth = np.maximum(np.bincount(cell - i, thinned, m), 1.0)
+                    change = self.rows(i, j, thinned, depth, loc_idx, loc_ind)
+                    change.data -= self.rows(i, j, orig_data, None, loc_idx, loc_ind).data
+                    step[i:j], lift = change @ B, depth ** self.power
+                    if self.power:
+                        step[i:j] -= np.outer(lift - self.lift[i:j], self.centre @ B)
+                    last = lambda x, add: np.log1p(add / (1 + add * (x - 1)))
+                    new = np.where(thinned[cut] > 0, last(np.maximum(thinned[cut], 1), (self.scale / depth)[at - i]), 0.0) * lift[at - i]
+                    orig_cut = orig_data[cut]
+                    old_step = np.where(orig_cut > 0, last(np.maximum(orig_cut, 1), (self.scale / self.depth)[at]), 0.0) * self.lift[at]
+                    for q_i, old in enumerate((old_step, new)):
+                        noise[i:j, q_i] = np.bincount(at - i, weight[gene] * thinned[cut] * old * new, m)
+
+            if mode == "none":
+                return None
+            if mode == "wealth":
+                some = lens > 0
+                if some.any():
+                    starts = loc_ind[:-1][some]
+                    w_out[0, i:j][some] = np.add.reduceat(thinned, starts, dtype=np.float64)
+                    w_out[1, i:j][some] = np.add.reduceat((thinned > 0).astype(np.int32), starts, dtype=np.float64)
+                return None
+
+            # mode == "packed": strip zeros & pack piece k into compact (q_c, dc_c, dx_c) right inside worker thread!
+            nz = thinned != 0
+            if nz.all():
+                c_dat, c_idx, c_ind = thinned, loc_idx.astype(np.int32, copy=False), loc_ind.astype(np.int64, copy=False)
+            else:
+                c_dat = thinned[nz]
+                c_idx = loc_idx[nz].astype(np.int32, copy=False)
+                c_ind = np.empty(m + 1, dtype=np.int64)
+                c_ind[0] = 0
+                c_lens_nz = np.zeros(m, dtype=np.int64)
+                some = lens > 0
+                if some.any():
+                    c_lens_nz[some] = np.add.reduceat(nz.astype(np.int64), loc_ind[:-1][some])
+                np.cumsum(c_lens_nz, out=c_ind[1:])
+            c_lens = np.diff(c_ind)
+            rt = np.zeros(m, dtype=np.float64)
+            rp = np.zeros(m, dtype=np.int32)
+            h0 = np.zeros(m, dtype=np.uint64)
+            gsum = np.zeros(G, dtype=np.uint64)
+            if len(c_dat) > 0:
+                some = c_lens > 0
+                if some.any():
+                    starts = c_ind[:-1][some]
+                    rt[some] = np.add.reduceat(c_dat, starts, dtype=np.float64)
+                    rp[some] = np.add.reduceat((c_dat > 0).astype(np.int32), starts, dtype=np.int32)
+                u_dat = c_dat.astype(np.uint64)
+                h0 = mixed(sp.csr_matrix((mixed(u_dat), c_idx, c_ind), shape=(m, G)) @ ones_g)
+                gsum = (sp.csr_matrix((u_dat, c_idx, c_ind), shape=(m, G)).T @ h0).astype(np.uint64, copy=False)
+            e_cnt = np.zeros(m, dtype=np.int64)
+            if len(c_dat) > 0:
+                q_c, dc_c, dx_c = pack_csr_arrays(c_idx, c_dat, c_ind, G)
+                some = c_lens > 0
+                if some.any():
+                    e_cnt[some] = np.add.reduceat((q_c == 0).astype(np.int64), c_ind[:-1][some])
+            else:
+                q_c = np.empty(0, dtype=np.uint8)
+                dc_c = np.empty(0, dtype=_delta_dtype(G))
+                dx_c = np.empty(0, dtype=self.X.dtype)
+            return (i, j, c_ind, e_cnt, q_c, dc_c, dx_c, rt, rp, h0, gsum)
+
+        if mode in ("none", "wealth"):
+            self.over(one_stream)
+            return (None if mode == "none" else w_out), step, noise
+
+        # Stream into pre-allocated flat q (nnz <= X.nnz -> ZERO q concatenation copy & O(1)-dispatch gather_csr!)
+        q_pre = np.empty(int(self.X.nnz), dtype=np.uint8)
+        dc_b = _ChunkBuilder(_delta_dtype(G))
+        dx_b = _ChunkBuilder(self.X.dtype)
+        indptr = np.empty(N + 1, dtype=np.int64)
+        esc_ptr = np.empty(N + 1, dtype=np.int64)
+        indptr[0] = 0
+        esc_ptr[0] = 0
+        row_totals = np.zeros(N, dtype=np.float64)
+        row_pos = np.zeros(N, dtype=np.int32)
+        cell_h0 = np.zeros(N, dtype=np.uint64)
+        raw_gene_sum = np.zeros(G, dtype=np.uint64)
+        nnz_acc = 0
+        esc_acc = 0
+        with worker_pool(self.threads) as pool:
+            for i, j, c_ind, e_cnt, q_c, dc_c, dx_c, rt, rp, h0, gsum in bounded_map(pool, self.threads, one_stream, range(len(self.pieces))):
+                c_nnz = int(c_ind[-1])
+                indptr[i + 1 : j + 1] = nnz_acc + c_ind[1:]
+                if c_nnz > 0:
+                    q_pre[nnz_acc : nnz_acc + c_nnz] = q_c
+                nnz_acc += c_nnz
+                np.cumsum(e_cnt, out=esc_ptr[i + 1 : j + 1])
+                esc_ptr[i + 1 : j + 1] += esc_acc
+                esc_acc = int(esc_ptr[j])
+                row_totals[i:j] = rt
+                row_pos[i:j] = rp
+                cell_h0[i:j] = h0
+                raw_gene_sum = (raw_gene_sum + gsum).astype(np.uint64, copy=False)
+                dc_b.append(dc_c)
+                dx_b.append(dx_c)
+        packed = CompactCSR(
+            shape=(N, G), dtype=self.X.dtype, indptr=indptr, esc_ptr=esc_ptr,
+            q=q_pre[:nnz_acc], dc=dc_b.finish(), dx=dx_b.finish(),
+            row_totals=row_totals, row_pos=row_pos, cell_h0=cell_h0,
+            raw_gene_sum=raw_gene_sum, has_sorted_indices=True,
+        )
+        return packed, step, noise
 
     def noise(self, weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """The noise of H, summed over the genes with these weights for every cell, and over the cells for every gene."""
@@ -284,13 +528,18 @@ class Logs:
 
         def one(k):
             i, j = self.pieces[k]
-            part = self.rows(i, j)
-            x, add = self.X.data[self.X.indptr[i]:self.X.indptr[j]].astype(np.float64), np.repeat(self.scale / self.depth[i:j], np.diff(part.indptr))
+            orig_data, loc_idx, loc_ind = self._raw_slice(i, j)
+            part = self.rows(i, j, orig_data, None, loc_idx, loc_ind)
+            x = orig_data.astype(np.float64)
+            add = np.repeat(self.scale / self.depth[i:j], np.diff(part.indptr))
             part.data = np.where(x > 0, x * np.square(np.log1p(add / (1 + add * (np.maximum(x, 1.0) - 1.0))) * np.repeat(self.lift[i:j], np.diff(part.indptr))), 0.0)
             out[i:j] = part @ weight
             return np.asarray(part.sum(axis=0)).ravel()
-        return out, np.sum(self.over(one), axis=0)
-
+        g_acc = np.zeros(self.X.shape[1], dtype=np.float64)
+        with worker_pool(self.threads) as pool:
+            for g_part in bounded_map(pool, self.threads, one, range(len(self.pieces))):
+                g_acc += g_part
+        return out, g_acc
 
 def fitted(H: Logs, B: np.ndarray):
     """How much the axes of the embedding H B are fitted to the noise of the very cells that they were learnt from.
@@ -438,6 +687,7 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
     B[columns] = encoder(Y, *of_cells)[0]
     if power:
         centre[columns] = Y.centre
+    del Y, of_cells
     H = Logs(X, scale, threads, power=power, centre=centre)
     mean, turn, T, w, weight = fitted(H, B)
     B = B @ turn
@@ -449,42 +699,60 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
     left = Z @ turn - old                                            # of the places by the map
     rest, free = apart(of_donors(left)), np.maximum(n - 1, 0.0)
     left -= means(left, code, D * M)[code]
-    within = lambda A, own: of_donors((A * own).sum(axis=1)[:, None]) * n / np.maximum(free, 1.0)        # covariance in a donor and leaf; own: less its mean there
     old = old - mean @ turn
     grid = 2.0 ** (np.floor(np.log2(Z.std() or 1.0)) - 16)           # places to five digits: later ones hang on the order in which sums are taken and on the machine, and leaves on any
+    w_max = float(w.max())
+    n_safe = np.maximum(n.ravel(), 1.0)
+    free_scale = (n / np.maximum(free, 1.0)).reshape(D, M, 1)
 
-    counts_of = lambda data: sp.csr_matrix((data, X.indices, X.indptr), shape=X.shape)
+    def with_fewer(share, draw, mode: str = "packed"):
+        """Where the cells lie once every molecule of a cell has been kept with this probability, and (optionally) the compact counts."""
+        counts, step, noise = H.with_fewer(share, anew(cells, seed, draw), genes, B, weight, mode=mode)
+        slope = lambda x, y, w_v: float(np.clip((w_v * x * y).sum() / max((w_v * x * x).sum(), 1e-300), 0.0, 1.0))
+        by_donor = of_donors(step)
+        by_flat = by_donor.reshape(D * M, -1)
+        effect = apart(by_donor)
+        # Tile within(old + step, step - usual) & within(old + step, left) in 8,192-row blocks (zero full N x K temporaries!)
+        sum_ws = np.zeros(D * M, dtype=np.float64)
+        sum_wl = np.zeros(D * M, dtype=np.float64)
+        for s0 in range(0, N, 8192):
+            s1 = min(s0 + 8192, N)
+            c_b = code[s0:s1]
+            there_b = old[s0:s1] + step[s0:s1]
+            diff_b = step[s0:s1] - by_flat[c_b]
+            sum_ws += np.bincount(c_b, weights=(there_b * diff_b).sum(axis=1), minlength=D * M)
+            sum_wl += np.bincount(c_b, weights=(there_b * left[s0:s1]).sum(axis=1), minlength=D * M)
+        ws_mat = (sum_ws / n_safe).reshape(D, M, 1) * free_scale
+        wl_mat = (sum_wl / n_safe).reshape(D, M, 1) * free_scale
+        gone = slope(effect, rest, n)
+        hidden = round(slope(apart(ws_mat, free), wl_mat, free), 2)
+        fit = (1.0 - hidden) * T
+        # Tile in-place displacement and projection back to Z coordinates (saves ~1.5 GB on 1.26M!)
+        out_Z = np.empty_like(Z, dtype=np.float32)
+        turn_T = turn.T
+        for s0 in range(0, N, 8192):
+            s1 = min(s0 + 8192, N)
+            u_b = by_flat[code[s0:s1]]
+            st_b = step[s0:s1]
+            st_b -= hidden * (st_b - u_b)
+            o_b = old[s0:s1]
+            mv_b = (o_b + st_b - noise[s0:s1, :1] * fit * o_b) / (1.0 - np.minimum(noise[s0:s1, 1:], w_max) * fit) - o_b - gone * u_b
+            out_Z[s0:s1] = (np.rint((Z[s0:s1] + mv_b @ turn_T) / grid) * grid).astype(np.float32)
+        del step, noise
+        return out_Z, counts
 
-    def with_fewer(share, draw):
-        """Where the cells lie once every molecule of a cell has been kept with this probability, and the counts that remain."""
-        counts, step, noise = H.with_fewer(share, anew(cells, seed, draw), genes, B, weight)
-        # An embedding may hide a part of this move: its mean, if donors have been brought together, and its noise, if the places were not made of these counts (but before a part was left out, or
-        # of another kind of data). The donors who were sequenced less deeply show it: what is hidden is in what the map leaves of their places. So of the mean and of the noise as much is taken
-        # back as makes what is left of the places the same in all donors of a leaf: the slope of what is left now on what the move brings; for noise, of their covariances with the places by the
-        # map (to two digits: it is not known better, and is 0 if the places were made of the counts)
-        slope = lambda x, y, w: float(np.clip((w * x * y).sum() / max((w * x * x).sum(), 1e-300), 0.0, 1.0))
-        by_donor, there = of_donors(step), old + step
-        effect, usual = apart(by_donor), by_donor.reshape(D * M, -1)[code]
-        gone, hidden = slope(effect, rest, n), round(slope(apart(within(there, step - usual), free), within(there, left), free), 2)
-        step -= hidden * (step - usual)
-        # the axes of the embedding are fitted to the noise that a cell had, but not to that which leaving molecules out makes: places are those on axes that are fitted to both
-        fit = (1 - hidden) * T
-        move = (old + step - noise[:, :1] * fit * old) / (1 - np.minimum(noise[:, 1:], w.max()) * fit) - old - gone * usual
-        return (np.rint((Z + move @ turn.T) / grid) * grid).astype(np.float32), counts_of(counts)
-
-    # depth of a donor: that of its cells against cells of the same kind in others. Of what kind a cell is may not depend on its depth: it is asked where the cells would lie had all been
-    # sequenced as little as the shallowest
-    lie, _ = with_fewer(np.minimum(np.percentile(H.depth, SHALLOW) / H.depth, 1.0), 0)
+    # depth of a donor: calibration draw 0 needs NO materialized counts (mode="none" saves 5.11 GiB!)
+    lie, _ = with_fewer(np.minimum(np.percentile(H.depth, SHALLOW) / H.depth, 1.0), 0, mode="none")
     kind = nearest(lie, means(lie, leaf, M))
+    del lie
     share = differ(kind)
     if share.min() == 1:
         return None
 
-    # There are no cells with next to nothing in them: such cells are filtered out before a study is looked at. So of the cells that have left out molecules those go that would not have passed:
-    # that have fewer counts, or fewer genes, than max(min, Gumbel extreme-value tail fence anchored on the SHALLOW and 10*SHALLOW log-percentiles of the donors who keep everything), making the floor immune to isolated near-empty outlier cells. As those that stay are richer than all were, a little more is left out, until the donors have the
-    # depth that they are to have. How counts and genes of a cell fade with its share is read from one try, as a power of the share
+    # Fade calibration draw needs ONLY (2, N) wealth (mode="wealth" saves 5.11 GiB + 15.33 GiB!)
     keeps, log = share == 1, np.log(share)
-    rich, some = wealth(X), wealth(counts_of(H.with_fewer(share[donor], anew(cells, seed), genes)[0]))
+    rich = wealth(X)
+    some = H.with_fewer(share[donor], anew(cells, seed), genes, mode="wealth")[0]
     w_keep = rich[:, keeps[donor]]
     q_lo, q_hi = np.percentile(np.log(np.maximum(w_keep, 1.0)), [SHALLOW, 10.0 * SHALLOW], axis=1)
     z_lo, z_hi = float(-ndtri(SHALLOW / 100.0)), float(-ndtri(10.0 * SHALLOW / 100.0))
@@ -506,11 +774,19 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
             break
     share = np.round(np.exp(log), 9)
 
+    use_compact = bool(_COMPACT_LOOKS.get() or isinstance(X, CompactCSR))
+
     def look(number):
-        places, counts = with_fewer(share[donor], number + 1)
+        places, counts = with_fewer(share[donor], number + 1, mode="packed" if use_compact else "counts")
+        if not use_compact:
+            counts = sp.csr_matrix((counts, X.indices, X.indptr), shape=X.shape)
         stays = (wealth(counts) >= least).all(axis=0)
         stays |= np.bincount(donor[stays], minlength=D)[donor] == 0  # no donor goes altogether
-        counts.data[np.repeat(~stays, np.diff(counts.indptr))] = 0
+        if not stays.all():
+            if use_compact:
+                counts = counts.mask_rows(stays)
+            else:
+                counts.data[np.repeat(~stays, np.diff(counts.indptr))] = 0
         return places, counts, stays
     return look
 

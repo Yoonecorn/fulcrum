@@ -12,7 +12,8 @@ from .gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets, _cau
 from .glmm import build_design_matrix
 from .wfr import normal_bundle_macro_wfr_pullback
 from .calibration import exact_permutation_space_info
-from .depth import both_sides_alike, mixed, within_blocks
+from ._packed import CompactCSR
+from .depth import _COMPACT_LOOKS, both_sides_alike, mixed, within_blocks
 from .expression import StateChanges, StateTest, in_rows
 from .intrinsic import IntrinsicShiftResult, test_intrinsic_state_shift
 from .looks import together
@@ -238,7 +239,7 @@ def _build_empty_latent_result(
 
 def _detect_non_count_matrix(X_expr) -> tuple[bool, str]:
     """Counts are whole numbers >= 0, and not only 0 and 1. Every value is looked at, block by block."""
-    if X_expr is None:
+    if X_expr is None or isinstance(X_expr, CompactCSR):
         return False, ""
     if sp.issparse(X_expr):
         data = np.asarray(X_expr.data)
@@ -406,7 +407,12 @@ def fit_arrays(
     # 1. Deterministic label-blind quantization T_0; equal-depth & equal-cell-count matching for all q >= 1 count contrasts
     qm0 = build_quantized_manifold(Z, donor_labels, device=device)
     qm = qm0
-    _is_nc, _nc_reason = _detect_non_count_matrix(X_expr)
+    if X_expr is not None and not sp.issparse(X_expr) and not isinstance(X_expr, (np.ndarray, CompactCSR)):
+        _packed_x, _is_nc, _nc_reason = CompactCSR.ingest_backed(X_expr)
+        if not _is_nc and _packed_x is not None:
+            X_expr = _packed_x
+    else:
+        _is_nc, _nc_reason = _detect_non_count_matrix(X_expr)
     counted_depth = X_expr is not None and not _is_nc
     counted_state = counted_depth and len(target_cols) == 1
     if _is_nc and not test_intrinsic:
@@ -422,7 +428,11 @@ def fit_arrays(
     if counted_depth:
         X_expr = in_rows(X_expr)
         x_depth = X[:, target_cols[0]].astype(np.float64) if len(target_cols) == 1 else X[:, target_cols].astype(np.float64)
-        fewer = both_sides_alike(np.asarray(Z), X_expr, qm0.donor_codes, qm0.cell_leaf_hard, x_depth, within_blocks(x_depth, X0, blocks_aligned), seed, _cpu_worker_budget())
+        _ctok = _COMPACT_LOOKS.set(True)
+        try:
+            fewer = both_sides_alike(np.asarray(Z), X_expr, qm0.donor_codes, qm0.cell_leaf_hard, x_depth, within_blocks(x_depth, X0, blocks_aligned), seed, _cpu_worker_budget())
+        finally:
+            _COMPACT_LOOKS.reset(_ctok)
         looks = 1 if fewer is None else LOOKS
         if counted_state and test_intrinsic:
             test = StateTest(X_expr, qm0.donor_codes, X, target_cols[0], strata=batch_strata, sample_blocks=blocks_aligned, alpha=float(alpha), seed=seed, looks=looks)
@@ -480,6 +490,10 @@ def fit_arrays(
         weights = np.zeros(len(donor_labels))
         weights[stay] = qm.cell_weights
         qm = replace(qm, cell_leaf_hard=qm.cell_leaf_hard[stand], donor_codes=qm.donor_codes[stand], cell_weights=weights)       # of all cells again
+        if look == 0 and fewer is not None:
+            fewer = None
+            if counted_state:
+                X_expr = None
         seen = None if test is None else test.look(counts, qm.cell_leaf_hard, qm, look, stay)
         looked.append((qm.cell_leaf_hard, {what: mr[what] for what in ("p", "obs_doubt", "effect", "size")} | ({} if seen is None else {"state_p": seen.p, "doubt": seen.doubt, "expected": seen.expected})))
         if look > 0:
