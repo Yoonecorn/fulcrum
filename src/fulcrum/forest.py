@@ -48,8 +48,13 @@ class Look:
         w /= w.sum()
         X = Z[order].astype(np.float32)
         origin = w @ X
-        back = np.argsort(order)
-        return cls((X - origin.astype(np.float32))[back], w[back], donor, n, depth, votes, origin, order, birth=np.zeros(len(Z)), moved=np.zeros(len(Z)))
+        X -= origin.astype(np.float32)
+        places_out = np.empty_like(X)
+        places_out[order] = X
+        del X
+        w_out = np.empty_like(w)
+        w_out[order] = w
+        return cls(places_out, w_out, donor, n, depth, votes, origin, order, birth=np.zeros(len(Z)), moved=np.zeros(len(Z)))
 
     def plant(self, weights: np.ndarray | None = None, places: np.ndarray | None = None, threads: int = 1, cells: np.ndarray | None = None) -> list[Tree]:
         """Trees of the cells: one of them as they are, or one for every row of weights of the donors. places: if they are others (trees x cells x coordinates)."""
@@ -162,7 +167,7 @@ class Forest:
         for l, look in enumerate(looks):
             some, own = np.arange(l, more, L), len(look.places)
             cells = np.round(own * min(FEW / own, 1.0) ** (GOLDEN * (some + 1) % 1)).astype(np.int64)
-            for s in range(0, len(some), step := max(AT_ONCE // look.places.size, 1) if L > 1 else len(some)):
+            for s in range(0, len(some), step := max(AT_ONCE // look.places.size, 1) if L > 1 else max(AT_ONCE // max(len(look.places), 1), 1)):
                 self.trees += look.plant(weights[some[s:s + step]], None if L == 1 else np.stack([self._seen(l, t) for t in some[s:s + step]]), threads, cells[s:s + step])
             self.of += [l] * len(some)
 

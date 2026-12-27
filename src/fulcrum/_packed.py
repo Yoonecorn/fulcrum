@@ -257,6 +257,11 @@ class CompactCSR:
     def _gather_unmasked(self, rows: np.ndarray) -> sp.csr_matrix:
         """Single-shot vectorized gather across arbitrary row indices (zero segment loops!)."""
         rows = np.asarray(rows, dtype=np.int64)
+        if rows.size:
+            if (rows < 0).any():
+                rows = np.where(rows < 0, rows + self.shape[0], rows)
+            if (rows < 0).any() or (rows >= self.shape[0]).any():
+                raise IndexError(f"row index out of bounds for axis 0 with size {self.shape[0]}")
         n_rows = len(rows)
         if n_rows == 0:
             return sp.csr_matrix((0, self.shape[1]), dtype=self.dtype)
@@ -303,6 +308,11 @@ class CompactCSR:
     def gather_csr(self, rows: np.ndarray) -> sp.csr_matrix:
         """Materialize arbitrary row indices respecting any active row_mask."""
         rows = np.asarray(rows, dtype=np.int64)
+        if rows.size:
+            if (rows < 0).any():
+                rows = np.where(rows < 0, rows + self.shape[0], rows)
+            if (rows < 0).any() or (rows >= self.shape[0]).any():
+                raise IndexError(f"row index out of bounds for axis 0 with size {self.shape[0]}")
         if self._row_mask is None:
             return self._gather_unmasked(rows)
         keep = self._row_mask[rows]

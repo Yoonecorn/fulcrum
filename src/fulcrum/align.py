@@ -1,15 +1,12 @@
 """Donors brought to each other: cells of a donor move with the population they are in, by what separates it from the matching populations of the other donors, beyond chance.
 
-In every pass the leaves of a tree are joined to about as many macro-populations as the data tell apart (heat trace), every two donors are matched by unbalanced optimal transport between
-the centres of these (entropic; what has no counterpart stays unmatched), and the average displacement of a population over all peers is taken back as far as it is larger than its error."""
+In every pass every two donors are matched by unbalanced optimal transport directly between the centres of the tree's leaves (entropic; what has no counterpart stays unmatched), and the average displacement of a population over all peers is taken back as far as it is larger than its error."""
 from __future__ import annotations
 
 import math
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.cluster.hierarchy import fcluster, linkage
-from scipy.spatial.distance import pdist
 
 from .quantize import bounded_map, worker_pool
 from .trees import Tree
@@ -102,18 +99,6 @@ def match(D2: np.ndarray, valid: np.ndarray, eps: np.ndarray, rho: np.ndarray, l
     return out_f, out_g, top
 
 
-def macro(G: np.ndarray, lam: np.ndarray, vec: np.ndarray, tau: float) -> np.ndarray:
-    """Macro-population of every leaf: about as many as the heat trace counts, by Ward's method on the diffusion coordinates."""
-    M = len(G)
-    some = (vec * vec).sum(axis=0) > 1e-12
-    k = int(np.clip(round(float(np.exp(-tau * lam[some]).sum()) if some.any() else M), 2, M))
-    if k >= M:
-        return np.arange(M)
-    Y = vec * np.exp(-0.5 * tau * lam)
-    Y /= np.maximum(np.linalg.norm(Y, axis=1, keepdims=True), 1e-12)
-    return fcluster(linkage(pdist(Y), method="ward"), t=k, criterion="maxclust") - 1
-
-
 def peers_of(n: np.ndarray, strata: np.ndarray | None, blocks: np.ndarray | None) -> np.ndarray:
     """Which donors one is compared with (donors x donors): not with others of its block, and with those of its stratum if there are any. If they are many, with so many of them, spread evenly
     over all in their order, which hangs on their cells alone."""
@@ -133,7 +118,7 @@ def peers_of(n: np.ndarray, strata: np.ndarray | None, blocks: np.ndarray | None
 def one_pass(Z: np.ndarray, code: np.ndarray, D: int, tree: Tree, peers: np.ndarray, threads: int, torch_dev=None) -> tuple[np.ndarray, np.ndarray]:
     """Z after one pass, and for every cell the share of its population that has no counterpart in other donors."""
     N, K = Z.shape
-    of_leaf, leaf, iso = macro(tree.overlap, *tree.heat), tree.leaf, tree.spread
+    of_leaf, leaf, iso = np.arange(len(tree.overlap), dtype=np.int64), tree.leaf, tree.spread
     M = int(of_leaf.max()) + 1
     at = code.astype(np.int64) * M + of_leaf[leaf]
     n = np.bincount(at, minlength=D * M).reshape(D, M).astype(np.float64)

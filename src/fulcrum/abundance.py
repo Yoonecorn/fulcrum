@@ -128,7 +128,7 @@ def side_scatter(z: np.ndarray, W: np.ndarray, s2: np.ndarray, X0: np.ndarray, x
         cov = np.linalg.inv((Q.T / (known + more)) @ Q)
         slope = cov @ Q.T @ (size / (known + more))
         off = np.square(size - Q @ slope) / (known + more)
-        more = max(more + (off.sum() - (len(Q) - Q.shape[1])) / (off / (known + more)).sum(), 0.0)
+        more = max(more + (off.sum() - (len(Q) - Q.shape[1])) / max(float((off / (known + more)).sum()), 1e-30), 0.0)
     slope, cov = slope[1:], cov[1:, 1:]
     rho = float((w @ (W * s2[:, None]) / w.sum()).mean())
     beyond = max(1.0 - len(slope) / max(float(slope @ np.linalg.solve(cov, slope)), 1e-12), 0.0)

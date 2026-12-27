@@ -22,7 +22,7 @@ from .trees import effective_depth
 
 TREES = 32                       # of populations: the more, the less a call hangs on chance (by the square root), and the longer it takes
 LOOKS = 8                        # at a study from which molecules or cells have to be left out at random, each with its share of the trees
-STATES = 2                       # of these looks with a test of expression
+STATES = 4                       # of these looks with a test of expression
 
 
 @dataclass

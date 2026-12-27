@@ -1,4 +1,4 @@
-# Fulcrum (v0.17.0)
+# Fulcrum (v0.18.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/fulcrum/blob/main/paper/FULCRUM.pdf) *(the paper covers v0.12.0; later changes are in [CHANGELOG.md](CHANGELOG.md) and [docs/DEPTH_AND_EXPRESSION.md](docs/DEPTH_AND_EXPRESSION.md))*
 
@@ -11,6 +11,41 @@ https://github.com/user-attachments/assets/1f212a2c-fcda-408e-8a4a-e9fb123a793d
 Fulcrum asks two questions of every region of a single-cell manifold: did these cells become more or less common (differential abundance, DA), and did their gene expression change (intrinsic state shift)? It is cluster-free, has zero dataset-specific tuning knobs, and scales to millions of cells and thousands of donors on CPU or GPU.
 
 It handles real clinical designs: multiple covariates, splines, 3+ level omnibus tests, arbitrary linear contrasts, and repeated biopsies or timepoints via `block_key`.
+
+## What's new in v0.18.0
+
+Fulcrum v0.18.0 removes the discrete alignment dendrogram cut that amplified seed jitter, smooths per-look depth noise with `STATES = 4`, and trims transient PCA-only forest memory while keeping v0.17.0's 32-tree accuracy, hard 8 GiB 1.26M survival, and exact NVIDIA CUDA parity.
+
+- **Leaf-level donor alignment cuts 5-seed abundance flips 4.3–8.4x (`align.py`):** Removing the discrete Ward dendrogram cut (`macro()`) inside `one_pass()` eliminates a 13.3x donor-mean jitter amplification across seeds. On paired 5-seed Wilk 44k runs with verified integer UMI counts, abundance call flips drop from 29.36% to 3.51% (unscaled PCA, 8.4x cut; 30.36% to 3.55% in the standard suite) and from 9.34% to 2.18% (scaled PCA, 4.3x cut), while scaled Wilk expression flips drop from 4.62% to 2.23% and Kong 46k expression flips fall from 13.29% to 10.44%.
+- **Smooth per-look depth noise & `STATES = 4` eliminate Wilk thinned-null expression false alarms (`depth.py`, `api.py`):** Dropping the 2-digit rounding on `hidden` and the look-0 noise cache and doubling expression looks (`STATES = 2` to 4) cuts 3x-thinned Seq-Well Wilk false expression runs from 6 of 50 (12.0%) to 0 of 50 (0.0%) and Kong from 2 of 50 (4.0%) to 1 of 50 (2.0%), keeping combined false alarms across all 100 true-UMI thinned dealings at 2 of 100 abundance (2.0%) and 1 of 100 expression (1.0%).
+- **Leaner peak RAM at 250k–1M cells (`forest.py`):** In-place `Look.at` centering and chunked single-look `Forest.plant` cut peak `VmHWM` on 1M 4-group PCA-only omnibus fits from 1.498 to 1.325 GiB (-177 MB, 0 FP), 250k PCA-only from 702.2 to 670.3 MB (-32 MB, 0 FP), backed Wilk 44k from 1.538 to 1.437 GiB (-103 MB), and backed 500k from 2.273 to 2.084 GiB (-189 MB, 0 FP), while synthetic 1.26M (1.01B nonzeros) still finishes inside a hard 8 GiB cap at 6.78 GiB with zero swap and zero temporary files.
+- **Full accuracy parity & clean invariants (`_packed.py`, `abundance.py`):** Six-regime real-cohort mean AUPRC holds at 0.8290 (vs 0.8288 in v0.17.0; within-lineage gradient 0.6937 to 0.6974, real-donor R7 null holds at 1 of 12 (Kong seed 704, 220 cells; 0 of 4 Wilk and 0 of 4 mouse), Dann 25k exact 0.9319 AUPRC / 0.8428 F1 / 23 max flips), `CompactCSR` now supports negative array indexing, `abundance.side_scatter` guards zero-residual denominators, and NVIDIA L4 CUDA preserves 0.0 max DA/state FDR difference across 55.2k cells.
+
+![Fulcrum v0.18.0 multi-cohort stability, thinned-null calibration, and memory summary](figures/fig8_v0180_stability.png)
+
+### v0.18.0 Stability, Null Calibration & Memory Summary (vs v0.17.0; Same-Machine Paired Except 1.26M)
+
+| Benchmark (Google Spot 4-vCPU `cap_memory=True`, verified integer counts) | v0.17.0 | v0.18.0 | Notes |
+|---|---:|---:|---|
+| Wilk 44k unscaled 5-seed DA flip share (paired) | 0.293643 | 0.035129 | 8.4x cut (standard suite 0.303616 to 0.035531) |
+| Wilk 44k scaled(10) 5-seed DA flip share (paired) | 0.093357 | 0.021824 | 4.3x cut; expression 0.046198 to 0.022338 |
+| Kong 46k 5-seed expression flip share (paired) | 0.132934 | 0.104368 | DA 0.038437 to 0.054261 |
+| Wilk 50 true-UMI 3x thinned expression FP runs | 6 | 0 | 12.0% to 0.0%; abundance stays 1 of 50 (2.0%) |
+| Kong 50 true-UMI 3x thinned expression FP runs | 2 | 1 | 4.0% to 2.0%; abundance stays 1 of 50 (2.0%) |
+| Real-donor R7 null FP runs (of 12) | 1 | 1 | 50 real-donor perms stay 2 DA, 1 state |
+| Six-regime real-cohort mean AUPRC | 0.8288 | 0.8290 | Within-lineage gradient 0.6937 to 0.6974 |
+| Dann 25k embryo AUPRC | 0.9319 | 0.9319 | F1 0.8428; 5-seed max flips 23 |
+| 1M 4-group PCA-only omnibus peak RAM (GiB) | 1.498 | 1.325 | -177 MB, 0 false positives (wall 8.53 to 9.23 s) |
+| 250k 2-group PCA-only peak RAM (MB) | 702.20 | 670.27 | -32 MB, 0 false positives (wall 2.34 to 2.43 s) |
+| Wilk 44k backed peak RAM (GiB) | 1.538 | 1.437 | -103 MB (wall 110.50 to 144.99 s) |
+| Kong 46k backed wall time (s) | 87.71 | 77.74 | 1.13x faster single-run (within inter-machine spread; peak RAM 1.498 to 1.703 GiB) |
+| 500k backed (3x depth) peak RAM (GiB) | 2.273 | 2.084 | -189 MB single-run (within inter-machine spread), 0 FP (wall 180.11 to 200.21 s) |
+| Synthetic 1.26M (1.01B nnz), hard 8 GiB cap peak RAM (GiB) | 6.650 | 6.776 | Separate 8-vCPU Spot machines, 0 swap, 0 temp files; wall 792.2 to 1,232.5 s (+56%) |
+
+**Honest v0.18.0 trade-offs & test coverage:**
+- While leaf-level alignment cuts unscaled Wilk DA flips 8.4x (29.36% to 3.51%), scaled Wilk DA 4.3x (9.34% to 2.18%), scaled Wilk expression 2.1x (4.62% to 2.23%), and Kong expression (13.29% to 10.44%), paired unscaled Wilk expression flips rise from 4.85% to 9.69% (standard suite 5.93% to 6.68%), Kong DA flips rise from 3.84% to 5.43%, and embed-only Wilk DA flips rise from 1.84% to 4.85% (still below 5%).
+- Doubling expression looks (`STATES = 2` to 4) adds 11%–34% wall time on same-machine raw-count pairs (Wilk 110.5 to 145.0 s backed / 96.8 to 129.7 s in-memory, TMS 42.9 to 49.5 s backed / 38.7 to 47.8 s in-memory, 500k 180.1 to 200.2 s) and +56% on separate-machine 1.26M hard-8 GiB (792.2 to 1,232.5 s; peak RAM 6.65 to 6.78 GiB), plus +0.20 GiB on Kong backed (1.498 to 1.703 GiB; single-run Kong backed speed and 500k backed RAM deltas lie within inter-machine v0.17.0 spread, while 1M PCA-only, 250k PCA-only, and Wilk backed RAM cuts exceed it). On rare-population AUPRC, the 6-regime shift is 0.6598 to 0.6574 (F1 0.5820 to 0.5757; offset by within-lineage gradient 0.6937 to 0.6974, raising 6-regime mean 0.8288 to 0.8290).
+- Full verification: 239 passed, 2 skipped (CUDA), 0 failed (241 collected) on CPU without PyTorch across 10 test files (with Part 1 of `test_depth_preserving_poisson_and_rising_depth_nulls` expanded from 5 seeds at <=1/5 [20%] to 25 seeds at <=3/25 DA/gene and <=4/25 state [16%]; over 50 seeds v0.17.0 gets 4/50, v0.18.0 gets 5/50, and `align="none"` gets 4/50, while seeds 0–4 alone hit 2/5 on both v0.18.0 and `align="none"`); 4 of 4 new regression tests fail on v0.17.0 and pass on v0.18.0; 36 passed, 0 failed on NVIDIA L4 CUDA with 0.0 max DA/state FDR difference across 55.2k cells.
 
 ## What's new in v0.17.0
 
@@ -117,7 +152,7 @@ Fulcrum v0.17.0 rebuilds the manifold partitioning, donor alignment, abundance i
 
 ## Known issues (0.15.0)
 
-- **Multi-look 5-seed variability on Wilk and border-cell bleed (border-cell spill reduced in v0.17.0; Wilk 5-seed variability remains open — see v0.17.0 trade-offs above):** Fixed-Tree `T_0` cuts 5-seed abundance flips 1.8–6× on Stephenson (1.09%), Kang (3.49% L4 / 3.00% Spot), Hagai (8.26%), and Wilk refitted PCA (15.0% all-cells / 12.93% max-pair), while Wilk on its published 7-donor PCA rose from 51.5% to 64.0% DA and 3.1% to 28.4% state flips (expression flips stay 0.09–0.31% on Kang/Stephenson and 37.0% on Hagai). Because whole communities are called, 16.4% mean (17.2% pooled) of called cells in unseen-cohort studies lie outside the perturbed cell type (21.2% with 4 against 4 donors).
+- **Multi-look 5-seed variability on Wilk and border-cell bleed (border-cell spill reduced in v0.17.0; Wilk 5-seed DA flips cut 8.4x in v0.18.0 — see v0.18.0 trade-offs above):** Fixed-Tree `T_0` cuts 5-seed abundance flips 1.8–6× on Stephenson (1.09%), Kang (3.49% L4 / 3.00% Spot), Hagai (8.26%), and Wilk refitted PCA (15.0% all-cells / 12.93% max-pair), while Wilk on its published 7-donor PCA rose from 51.5% to 64.0% DA and 3.1% to 28.4% state flips (expression flips stay 0.09–0.31% on Kang/Stephenson and 37.0% on Hagai). Because whole communities are called, 16.4% mean (17.2% pooled) of called cells in unseen-cohort studies lie outside the perturbed cell type (21.2% with 4 against 4 donors).
 - **Rare-cell ranking tradeoff & 3-group wall time (rare-cell ranking addressed in v0.17.0; 3-group wall time from v0.15.0 — see v0.17.0 trade-offs above):** Unifying `rank()` with Smyth EB + 4-scale Wakefield lifts subtle within-lineage gradients (+3.7 pp AUPRC; +3.4 pp open-mirror `R3`) while trading off rare-cell and global-gradient ranking on small cohorts (Wilk+Kong −2.9/−2.6 pp; mouse muscle −8.8 pp rare / −8.7 pp global over 2 runs each). Three-group (`q >= 2`) depth-equalized fits take 4–5× longer (8.5–10.2 s → 38.7–51.9 s on 4 CPU cores) because v0.15.0 now runs 4-look thinning for `q >= 2`.
 - **Multi-DOF expression fallback & non-count inputs:** Contrasts with `q >= 2` degrees of freedom equalize sequencing depth and cell counts for abundance (0/24 false calls on 3-group depth nulls), while expression testing for `q >= 2` and non-count inputs (`allow_non_count=True`) still uses the v0.13.0 linear expression test (`HallPooled`, which assumes shared-direction arm skewness).
 - **Small cohorts & heavy-tailed donor variance:** Exact two-sided permutations abstain at α = 0.05 for 3 vs 3 donors (`p_min = 0.10`), and severe 3× unequal-arm donor variance still yields ~7–8% DA false calls (vs 5% nominal). Wilk+Kong 100 perms sit at 6/100 DA, 4/100 state, 4/100 gene (50 paired Spot perms at 4/50 DA, 1/50 state, 1/50 gene).
@@ -140,7 +175,7 @@ $$
 $$
 
 5. **Multi-resolution empirical-Bayes donor testing (`abundance.py`, `hierarchy.py`, `glmm.py`).** Four-scale empirical-Bayes abundance scoring across all 32 trees combines contrast-weighted variance completion, Ridge-deconvolved positive side-scatter, Smyth variance moderation, and a Webb-6 wild cluster bootstrap with singleton-arm abstention when `p_min_attainable > alpha`.
-6. **Hierarchical expression testing (`expression.py`, `hierarchy.py`).** For every leaf and community across 2 expression looks, donors are compared against their cell-mix expectation using `surest`-child spread flooring, leave-one-out tail medians (`of_others`), and dual-partition FWER (`as_first`) against donor-label permutations to control family-wise error at 5%.
+6. **Hierarchical expression testing (`expression.py`, `hierarchy.py`).** For every leaf and community across 4 expression looks, donors are compared against their cell-mix expectation using surest-child spread flooring, leave-one-out tail medians (`of_others`), and dual-partition FWER (`as_first`) against donor-label permutations to control family-wise error at 5%.
 7. **Population-addressed genes (`expression.py`).** Each called community estimates its fraction of changed genes by maximum likelihood, assigns each gene to its highest-odds community, and computes community-level permutation FDR.
 
 [docs/DEPTH_AND_EXPRESSION.md](docs/DEPTH_AND_EXPRESSION.md) walks through steps 1, 6, and 7 in full detail.
@@ -367,10 +402,10 @@ Fulcrum exposes zero dataset-specific tuning knobs. Fixed architectural conventi
 | Module | Fixed constants | Role |
 |---|---|---|
 | `trees.py`, `forest.py`, `api.py` | `TREES=32`, `AXES=3` (`eigh`), `BINS=64`, `REACH=6.0`, `NARROW=0.05`, `KEEP=4`, `CYCLES=8`, `CLOSE=1e-2`, `EXACT=1e-6`, `END=1000`, `FEW_GUIDE=8192`, `FEW=32768`, `EVEN=4.0`, `GUIDES=8`, `PASSES=64` | Multi-scale 32-tree manifold partitioning & donor-weight sampling |
-| `align.py` | `PAIRS=2^20`, `TURNS=200`, `CLOSE=1e-6`, `PEERS=128`, `65,536`-cell streaming chunks | Label-blind multi-pass donor alignment |
+| `align.py` | `PAIRS=2^20`, `TURNS=200`, `CLOSE=1e-6`, `PEERS=128`, `65,536`-cell streaming chunks | Label-blind leaf-level multi-pass donor alignment (no Ward dendrogram cut) |
 | `gauge.py`, `glmm.py` | Two-walker heat trace (`walkers=2`), Cauchy floor `0.25*se_med^2`, 0.5 breakdown, zero-leaf pruning; thin-SVD PQL (tol 1e-10, 500 cap, damp 0.5) | Compositional reference gauge & nuisance NB-GLMM |
 | `abundance.py`, `hierarchy.py` | `SIZES=(1, 1/4, 1/16, 1/64)`, `LARGEST=20.0`, `PILOT=256`, `WATCHED=2^14`, `AT_ONCE=64`, Webb-6 wild bootstrap, Smyth 2004 variance moderation | Multi-resolution empirical-Bayes abundance inference & hierarchy aggregation |
-| `_packed.py`, `depth.py`, `expression.py`, `looks.py` | `LOOKS=8`, `STATES=2`, `2^12` histogram bins, `2^21`-nnz windows, `512 MiB` / `256 MiB` caps, zero-copy `ThinnedView` on 1-byte `CompactCSR` | Equal-depth thinning & hierarchical expression testing |
+| `_packed.py`, `depth.py`, `expression.py`, `looks.py` | `LOOKS=8`, `STATES=4`, `2^12` histogram bins, `2^21`-nnz windows, `512 MiB` / `256 MiB` caps, zero-copy `ThinnedView` on 1-byte `CompactCSR` | Equal-depth thinning & hierarchical expression testing |
 | `calibration.py`, `intrinsic.py`, `quantize.py` | Exact orbit `p_min`, 36-pt GCV, cross-gene median-pooled Hall (1992) gene `t`, `QuantizedManifold` container & worker pools | Omnibus calibration, linear fallback & manifold containers |
 
 </details>
@@ -383,7 +418,7 @@ See [`CITATION.cff`](CITATION.cff), or use:
 @software{tarashansky2026fulcrum,
   author  = {Tarashansky, Alexander},
   title   = {Fulcrum: Zero-Tuning Continuous Manifold Differential Abundance and Transcriptional State-Shift Inference},
-  version = {0.17.0},
+  version = {0.18.0},
   year    = {2026},
   url     = {https://github.com/openevidence/fulcrum}
 }

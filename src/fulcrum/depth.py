@@ -748,14 +748,12 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
     n_safe = np.maximum(n.ravel(), 1.0)
     free_scale = (n / np.maximum(free, 1.0)).reshape(D, M, 1)
 
-    rich, noises = wealth(X), {}
+    rich = wealth(X)
     use_compact = bool(_COMPACT_LOOKS.get() or isinstance(X, CompactCSR))
 
     def with_fewer(share, look=0, counted=False, name=None, cal_seed=None):
         mode = ("packed" if use_compact else "counts") if counted else "none"
-        need_noise = name is None or name not in noises
-        counts, step, noise, held = H.with_fewer(share, anew(cells, seed if cal_seed is None else cal_seed), genes, B, weight, look, counted, need_noise, mode=mode)
-        noise = noises.setdefault(name, noise) if name is not None else noise
+        counts, step, noise, held = H.with_fewer(share, anew(cells, seed if cal_seed is None else cal_seed), genes, B, weight, look, counted, True, mode=mode)
         slope = lambda x_v, y_v, w_v: float(np.clip((w_v * x_v * y_v).sum() / max((w_v * x_v * x_v).sum(), 1e-300), 0.0, 1.0))
         by_donor = of_donors(step)
         by_flat = by_donor.reshape(D * M, -1)
@@ -772,7 +770,7 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
         ws_mat = (sum_ws / n_safe).reshape(D, M, 1) * free_scale
         wl_mat = (sum_wl / n_safe).reshape(D, M, 1) * free_scale
         gone = slope(effect, rest, n)
-        hidden = round(slope(apart(ws_mat, free), wl_mat, free), 2)
+        hidden = slope(apart(ws_mat, free), wl_mat, free)
         fit = (1.0 - hidden) * T
         out_Z = np.empty_like(Z, dtype=np.float32)
         turn_T = turn.T
@@ -850,7 +848,6 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
     def drop_embed_state():
         nonlocal old, left, Z, B
         old = left = Z = B = None
-        noises.clear()
     look.drop_embed_state = drop_embed_state
     return look
 

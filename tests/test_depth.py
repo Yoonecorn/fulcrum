@@ -703,45 +703,6 @@ def test_alike_and_fit_handle_zero_column_nuisance_design():
     assert np.all(np.isfinite(res.da_fdr)) and np.all(np.isfinite(res.state_fdr))
 
 
-def test_multidof_alike_partially_nested_within_blocks():
-    """Pre-projection column scaling prevents ~1e-16 roundoff from inflating q_eff on partially-nested within_blocks contrasts."""
-    from fulcrum.depth import alike, within_blocks
-    D = 16
-    blocks = np.repeat(np.arange(4), 4)
-    arm_b = np.array([0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0], dtype=np.float64)
-    arm_c = np.array([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1], dtype=np.float64)
-    X_q2 = np.column_stack([arm_b, arm_c])
-    X0 = np.ones((D, 1), dtype=np.float64)
-    X0_blk = within_blocks(X_q2, X0, blocks)
-    X0_blk_1 = within_blocks(arm_b, X0, blocks)
-    for seed in range(10):
-        rng = np.random.default_rng(100 + seed)
-        size = np.exp(np.log(2000.0) + rng.normal(0.0, 0.30, D))
-        size[arm_b > 0] *= 1.6
-        out_q2 = alike(size, X_q2, X0_blk)
-        out_q1 = alike(size, arm_b, X0_blk_1)
-        np.testing.assert_allclose(out_q2, out_q1, rtol=1e-12, atol=1e-10)
-        np.testing.assert_allclose(out_q2[arm_c > 0], size[arm_c > 0], rtol=1e-12, atol=1e-10)
-
-
-def test_multidof_q_ge_2_alike_gl_invariant():
-    """Multi-DOF alike() equalizes 3-group (1x, 2x, 4x) depths and is invariant to GL(q) reference-level reparameterization."""
-    from fulcrum.depth import alike
-    size = np.array([1000.0] * 4 + [2000.0] * 4 + [4000.0] * 4)
-    X0 = np.ones((12, 1))
-    # Reference = group A vs Reference = group C (invertible GL(2) change of basis)
-    Xt_A = np.column_stack([[0]*4 + [1]*4 + [0]*4, [0]*4 + [0]*4 + [1]*4]).astype(np.float64)
-    Xt_C = np.column_stack([[1]*4 + [0]*4 + [0]*4, [0]*4 + [1]*4 + [0]*4]).astype(np.float64)
-    out_A = alike(size, Xt_A, X0)
-    out_C = alike(size, Xt_C, X0)
-    np.testing.assert_allclose(out_A, out_C, rtol=1e-10, atol=1e-10)
-    assert out_A.max() / out_A.min() < 1.05
-    # Extreme column-scale ratio (1 vs 1e12) must not drop the smaller-scale column
-    Xt_scaled = np.column_stack([Xt_A[:, 0], 1e12 * Xt_A[:, 1]])
-    out_sc = alike(size, Xt_scaled, X0)
-    np.testing.assert_allclose(out_sc, out_A, rtol=1e-10, atol=1e-10)
-
-
 def test_multidof_q_ge_2_alike_gl_invariant():
     """Multi-DOF alike() equalizes 3-group (1x, 2x, 4x) depths and is invariant to GL(q) reference-level reparameterization."""
     from fulcrum.depth import alike

@@ -160,23 +160,23 @@ lesions, mouse pancreas; as they are, with a type's genes halved, with one arm t
 | genes for the first trend | 2,048 | of the variance: run time | 0 / 0 |
 | polynomial for the sums over genes | up to t = 3, degree 6 | accuracy, run time | 0 / 1, 0 / 0 |
 | two-way fit of leaves and donors | to a hundredth of a gene's mean, at most 20 turns | accuracy; if it ends early, the test is more careful | 0 / 0, 0 / 0 |
-| looks (`LOOKS`) | 4 | at a study from which molecules are left out: the more, the less hangs on the seed | 6 / 3 |
+| looks (`LOOKS`, `STATES`) | 8 (`STATES = 4` in v0.18.0) | equal-depth thinned looks (`LOOKS = 8`) and expression-test looks (`STATES = 4`); more looks reduce seed variance | 6 / 3 |
 | noise of the donors' depths and numbers of cells | 1 | in their shrinkage 1 - 1/t^2 (James and Stein) | 6 / 10 |
 | lowest depth (`SHALLOW`) | 1st percentile | at which cells are asked of what kind they are, and lower anchor (`SHALLOW`, `10 * SHALLOW`) of the Gumbel extreme-value cell-filter fence | 9 / 7 |
 | extreme-value floor fence | `z_mode + 2 / z_mode` | Gumbel upper-tail extrapolation from `SHALLOW` and `10 * SHALLOW` log-percentiles protecting the cell filter against single near-empty outliers | — |
 | Ledoit-Wolf ridge floor | `1e-6` | minimum shrinkage `rho` keeping `(1 - rho) K + rho mu I` invertible when all expressed genes are collinear | — |
 | donor variance floor | `min(max(weak, 1e-4), 0.05)` | minimum positive donor variance ratio in `Table.variances` keeping `among` full rank under indefinite `K` | — |
-| ranking Wakefield scales (`_RANK_WAKEFIELD_SCALES`) | `0.0625, 0.25, 1.0, 4.0` | multi-scale prior variances for unified Smyth-EB Wakefield ranking (`_rank_evidence_1dof`) in `abundance.py/hierarchy.py` (single inclusion probability inside `resolution_posterior()`) | — |
-| minimum occupied histogram bins per child | `3` | continuous-Gaussian regularity guard preventing Schwarz BIC from splitting exact duplicate coordinates into Dirac-delta leaves (`quantize.py`) | — |
+| empirical-Bayes abundance prior scales (`SIZES`) | `(1, 1/4, 1/16, 1/64)` | four-scale prior variance grid (`4**-k` for `k=0..3`) in `abundance.py` | — |
+| minimum leaf share (`NARROW`) | `0.05` | minimum child-component share guarding Schwarz-BIC splits in `trees.py` | — |
 | cells left out to judge the map | a tenth | cross-validation | 9 / 5 |
 | stop of the map's solver | a twentieth | of what is left to explain | 7 / 4 |
 | scale of the logarithm in the map: step | factor 4, then finer | of the search | 4 / 4, 8 / 2 |
 | scale of the logarithm in the map: stop | a tenth | gain at which the search ends | 9 / 4 |
 | scale of the logarithm in the map: axes | 8 widest | that tell it | 10 / 5 |
 | power of depth in the map | steps of 1/2, then finer; to 1/16 | of the search; places made of logarithms have 0 | 0 / 0, 0 / 0 |
-| share of the noise that the places hide | to 2 digits | 0 stays exactly 0 | 1 / 2 |
+| share of the noise that the places hide | continuous (unrounded in v0.18.0, per-look noise) | removes the 2-digit rounding step and look-0 cache discontinuity | 1 / 2 |
 | curve of the fit to noise (1.4) | 256 points, lower end | accuracy | 4 / 8, 3 / 5 |
-| samples of cells for the map | 65,536 and 8,192 | run time | 0 / 0, 5 / 3 |
+| samples of cells for the map (`ENOUGH`, `FEW`) | 16,384 and 8,192 | run time | 0 / 0, 5 / 3 |
 | binomial law | expansion from 64 molecules on | accuracy | 3 / 4 |
 | 1-byte pair-encoded CSR (`_packed.py`) | counts 1–8 with gap 1–2^(8-x) into 1 byte (sentinel 0 escapes to `dc`/`dx`) | lossless in-RAM compression for backed & thinned counts (bit-exact) | 0 / 0 |
 | backed HDF5 ingest chunk (`chunk_rows`) | 16,384 rows | single-pass streaming validation & packing of backed `.h5ad` files | 0 / 0 |
@@ -189,7 +189,7 @@ nearly always towards more right calls; one of 24 variants of the test of expres
 differ by at most .02 in recall. They stay on the list of open constants.
 
 
-### v0.17.0 Multi-Scale Forest, Alignment, Abundance & Spill Constants
+### v0.18.0 Multi-Scale Forest, Alignment, Abundance & Stability Constants
 
 | Module | Symbol | Value | Role |
 |---|---|---:|---|
@@ -197,9 +197,9 @@ differ by at most .02 in recall. They stay on the list of open constants.
 | `trees.py` | `AXES`, `REACH`, `BINS`, `NARROW` | `3`, `6.0`, `64`, `0.05` | Exact top covariance eigenvectors (`np.linalg.eigh`) per split, projection clip, 1D histogram bins, and minimum component share |
 | `trees.py` | `KEEP`, `CYCLES`, `CLOSE`, `EXACT`, `END` | `4`, `8`, `1e-2`, `1e-6`, `1000` | Maximum (top 4) starting points kept per node, initial multi-start EM cycles & tolerance, final winning-split EM convergence tolerance, and maximum final EM cycle cap |
 | `trees.py` | `TOGETHER`, `GOLDEN`, `AT_ONCE` | `2**11` (`2048`), `(sqrt(5)-1)/2`, `2**23` | Cell-batch tile size, golden-ratio stride, and vectorized accumulation chunk size |
-| `align.py` | `PAIRS`, `TURNS`, `CLOSE`, `PEERS` | `2**20`, `200`, `1e-6`, `128` | Alignment pair sample cap, solver turns, convergence tolerance, and peer cap (`65,536`-cell streaming chunks) |
-| `forest.py` | `EVEN`, `FEW_GUIDE`, `FEW`, `GUIDES`, `PASSES` | `4.0`, `2**13` (`8192`), `2**15` (`32768`), `8`, `64` | Gamma shape parameter for donor-weight Latin-hypercube draws, guide-tree fit cap, test-tree fit cap, guide count, and alignment passes (`bring_together` uses `65,536`-cell chunks) |
-| `api.py` | `TREES`, `LOOKS`, `STATES` | `32`, `8`, `2` | Multi-scale partition forest size, equal-depth thinning looks, and expression-test looks |
+| `align.py` | `PAIRS`, `TURNS`, `CLOSE`, `PEERS` | `2**20`, `200`, `1e-6`, `128` | Leaf-level Sinkhorn alignment (no discrete Ward dendrogram cut): pair sample cap, solver turns, convergence tolerance, and peer cap (`65,536`-cell streaming chunks) |
+| `forest.py` | `EVEN`, `FEW_GUIDE`, `FEW`, `GUIDES`, `PASSES` | `4.0`, `2**13` (`8192`), `2**15` (`32768`), `8`, `64` | Gamma shape for donor-weight Latin-hypercube draws, guide-tree fit cap, test-tree fit cap, guide count, and alignment passes (chunked `L == 1` planting and in-place `Look.at`) |
+| `api.py` | `TREES`, `LOOKS`, `STATES` | `32`, `8`, `4` | Multi-scale partition forest size, equal-depth thinning looks, and expression-test looks (`STATES` doubled to 4 in v0.18.0) |
 | `abundance.py` | `SIZES`, `LARGEST`, `PILOT`, `WATCHED`, `AT_ONCE` | `(1, 1/4, 1/16, 1/64)`, `20.0`, `256`, `2**14`, `64` | Four-scale empirical-Bayes prior variance grid (`4**-k` for `k=0..3`), effect cap, pilot wild-bootstrap draws, watched cells, and wild-bootstrap draw batch size (Smyth 2004 variance moderation) |
 | `depth.py` | `alike` collinearity guard | `1e-12` | Returns `cur` unchanged when all projected contrast columns lie in `span(X0)` |
 | `expression.py` | `middle()` bins, `States` window & RAM caps | `2**12`, `2**21` nnz, `512 MiB` / `256 MiB` | Histogram centering bins, sparse-scatter window cap, live dense table cap (`512 MiB`), and `every=True` gene-tensor cap (`256 MiB`) |

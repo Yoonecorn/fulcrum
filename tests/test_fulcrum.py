@@ -1769,9 +1769,9 @@ def test_depth_preserving_poisson_and_rising_depth_nulls():
     cents = rg.normal(0, 1, (n_cl, K)); cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 8.0
     g_prob = rg.dirichlet(np.ones(G) * 2.0)
 
-    # 1. Depth-preserving Poisson null (counts redrawn as Poisson(cell_total * gene_share))
+    # 1. Depth-preserving Poisson null (counts redrawn as Poisson(cell_total * gene_share), 25 seeds)
     da_dp = st_dp = gn_dp = 0
-    for s in range(5):
+    for s in range(25):
         rg_s = np.random.default_rng(9040 + s)
         Zl, Xl, dl, cl = [], [], [], []
         for d in range(D):
@@ -1789,7 +1789,7 @@ def test_depth_preserving_poisson_and_rising_depth_nulls():
         a_dp.obsm["X_pca"] = np.vstack(Zl)
         r = fl.fit(a_dp, design="~ cond", sample_key="donor", contrast="cond", use_rep="X_pca", test_intrinsic=True, allow_non_count=True, seed=s, device="cpu")
         da_dp += int(r.da_sig.any()); st_dp += int(r.state_sig.any()); gn_dp += int((r.intrinsic.gene_fdr <= 0.05).any())
-    assert da_dp <= 1 and st_dp <= 1 and gn_dp <= 1
+    assert da_dp <= 3 and st_dp <= 4 and gn_dp <= 3
 
     # 2. 4x rising depth between groups adjusted with sample-level log_depth covariate (20 seeds)
     da_rd = st_rd = gn_rd = 0
