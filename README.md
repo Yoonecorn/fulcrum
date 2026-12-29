@@ -1,4 +1,4 @@
-# Fulcrum (v0.20.0)
+# Fulcrum (v0.20.1)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/fulcrum/blob/main/paper/FULCRUM.pdf) *(the paper covers v0.12.0; later changes are in [CHANGELOG.md](CHANGELOG.md) and [docs/DEPTH_AND_EXPRESSION.md](docs/DEPTH_AND_EXPRESSION.md))*
 
@@ -23,9 +23,9 @@ Fulcrum v0.20.0 combines an optional zero-ABI Cython sparse count reader (`_trel
 - **Compiled speed with effortless pure-Python fallback:** Prebuilt multi-platform wheels (`cibuildwheel`, Linux `x86_64`/`aarch64` & macOS `arm64`/`x86_64`, Python 3.10–3.13) ship the optional native reader, while `FULCRUM_PURE_PYTHON=1` and Cython-free/compiler-free installs fall back transparently to bit-identical NumPy. Verified clean on `numpy 2.6.0` + `pandas 3.1.2` (`-W error`) and inside a hard `8 GiB` memory cgroup on `1.26M × 2,000` (`1.84B` non-zero counts: `4.177 GiB` peak RAM in `265.4 s`, `0` DA FP, `0` State FP, `0` temp files).
 - **Honest trade-offs & scope:** `Wilk` 50 `3×`-thinned real-cell nulls moved `0 -> 1/50` DA and `0 -> 2/50` State (both well below 5%), `Wilk` scaled 5-seed State flips moved `0.00% -> 1.08%`, `10D 600k` uniform-ball wall moved `99.17 -> 104.43 s` (`+5.3%`), and backed `Kong`/`Perez` peak RAM moved `+27.8 MB` / `+0.026 GiB`. The `>50%` one-sided abundance warning is diagnostic only and never alters statistical calls.
 
-### Same-Machine Paired Benchmarks (v0.19.0 vs v0.20.0)
+### Same-Machine Paired Benchmarks (v0.19.0 vs v0.20.1)
 
-| Metric | v0.19.0 | v0.20.0 |
+| Metric | v0.19.0 | v0.20.1 |
 |---|---:|---:|
 | 6-regime mean AUPRC | 0.8219 | 0.8219 |
 | 39-run mean AUPRC | 0.8123 | 0.8123 |
@@ -546,7 +546,7 @@ See [`CITATION.cff`](CITATION.cff), or use:
 @software{tarashansky2026fulcrum,
   author  = {Tarashansky, Alexander},
   title   = {Fulcrum: Zero-Tuning Continuous Manifold Differential Abundance and Transcriptional State-Shift Inference},
-  version = {0.20.0},
+  version = {0.20.1},
   year    = {2026},
   url     = {https://github.com/openevidence/fulcrum}
 }

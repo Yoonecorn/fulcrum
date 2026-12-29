@@ -3647,7 +3647,7 @@ def test_v0120_r7_large_d_600_row_shuffle_and_rotation_invariant():
         assert int(np.sum(r_base.da_sig[perm] != r_shuf.da_sig)) == 0
 
         Q = ortho_group.rvs(K, random_state=seed + 200)
-        r_rot = fl.fit_arrays((Z @ Q).astype(np.float32), dl_arr, meta, design="~ g", contrast="g[T.case]", align="auto", test_intrinsic=False, seed=0, device="cpu")
+        r_rot = fl.fit_arrays(Z.astype(np.float64) @ Q, dl_arr, meta, design="~ g", contrast="g[T.case]", align="auto", test_intrinsic=False, seed=0, device="cpu")
         assert int(np.sum(r_base.da_sig != r_rot.da_sig)) == 0
 
 
