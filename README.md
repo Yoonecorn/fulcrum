@@ -105,10 +105,11 @@ Full version history and historical release notes live in [CHANGELOG.md](CHANGEL
 
 ```bibtex
 @software{tarashansky2026fulcrum,
-  author  = {Tarashansky, Alexander},
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
   title   = {Fulcrum: Zero-Tuning Continuous Manifold Differential Abundance and Transcriptional State-Shift Inference},
   year    = {2026},
-  url     = {https://github.com/openevidence/fulcrum}
+  url     = {https://github.com/openevidence/fulcrum},
+  note    = {Corresponding author: OpenEvidence}
 }
 ```
 
