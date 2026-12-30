@@ -65,6 +65,7 @@ def write_synthetic_pbx(
     meta: dict | None = None,
     cell_codec: int = _pbx.CODEC_NONE,
     extra_blocks: dict[str, np.ndarray] | None = None,
+    gene_ids: list[str] | None = None,
 ) -> Path:
     """Minimal self-contained PBX v1 writer for unit tests (supports deflate-raw gene shards + cell chunks)."""
     X_csr = X.tocsr().astype(np.float32)
@@ -113,6 +114,9 @@ def write_synthetic_pbx(
     add_block("cell/barcode", "column", [("barcode", "utf8", [n_cells], None, bc_bytes)])
     gn_bytes = "\n".join(gene_names).encode("utf-8")
     add_block("gene/name", "gene", [("name", "utf8", [n_genes], None, gn_bytes)])
+    if gene_ids is not None:
+        gid_bytes = "\n".join(gene_ids).encode("utf-8")
+        add_block("gene/id", "gene", [("id", "utf8", [n_genes], None, gid_bytes)])
     if latent is not None:
         lat32 = np.asarray(latent, dtype="<f4")
         add_block("latent", "latent", [("latent", "f32", list(lat32.shape), "shuffle", _shuffle(lat32))])
@@ -502,3 +506,86 @@ def test_pbx_separate_per_donor_pca_files_match_no_latent_joint_pca(tmp_path):
     assert int((r_lat.da_sig != r_nolat.da_sig).sum()) == 0
     assert float(np.max(np.abs(r_lat.da_fdr - r_nolat.da_fdr))) == 0.0
     assert float(np.max(np.abs(r_lat.da_lfc - r_nolat.da_lfc))) == 0.0
+
+
+def test_pbx_duplicate_symbol_disambiguation_and_duplicate_gene_id_rejection(tmp_path):
+    """Repeated gene/name symbols (e.g. Ensembl Y_RNA) disambiguate via gene/id; repeated gene/id raises PbxError."""
+    rng = np.random.default_rng(2026)
+    X = sp.csr_matrix(rng.poisson(1.5, size=(24, 6)).astype(np.float32))
+    obs = {"donor": np.repeat(["D0", "D1"], 12), "cond": np.repeat(["ctrl", "case"], 12)}
+    gnames = ["CD3D", "Y_RNA", "MS4A1", "Y_RNA", "", "Y_RNA"]
+    gids = ["ENSG00000167286", "ENSG00000201001", "ENSG00000156738", "ENSG00000201002", "ENSG00000299999", "ENSG00000201003"]
+
+    p_ok = write_synthetic_pbx(tmp_path / "y_rna.pbx", X, gnames, obs, gene_ids=gids)
+    a = fl.read_pbx(p_ok, as_anndata=True)
+    assert list(a.var_names) == [
+        "CD3D",
+        "Y_RNA_ENSG00000201001",
+        "MS4A1",
+        "Y_RNA_ENSG00000201002",
+        "ENSG00000299999",
+        "Y_RNA_ENSG00000201003",
+    ]
+    assert list(a.var["gene_id"]) == gids
+    np.testing.assert_array_equal(a.X.toarray(), X.toarray())
+
+    # Repeated gene/id MUST raise PbxError even when gene/name symbols are unique!
+    uniq_names = ["G0", "G1", "G2", "G3", "G4", "G5"]
+    dup_gids = list(gids)
+    dup_gids[3] = dup_gids[1]
+    p_dup_id = write_synthetic_pbx(tmp_path / "dup_gid.pbx", X, uniq_names, obs, gene_ids=dup_gids)
+    with pytest.raises(_pbx.PbxError, match="Duplicate or empty gene/id"):
+        fl.read_pbx(p_dup_id, as_anndata=True)
+
+    # Repeated gene/name with repeated gene/id also raises clean PbxError!
+    p_bad = write_synthetic_pbx(tmp_path / "y_rna_bad.pbx", X, gnames, obs, gene_ids=dup_gids)
+    with pytest.raises(_pbx.PbxError, match="Duplicate or empty gene/id"):
+        fl.read_pbx(p_bad, as_anndata=True)
+
+
+def test_pbx_external_delegation_branch_disambiguates_and_validates(tmp_path, monkeypatch):
+    """Regression test: optional panbiota_pbx / panbiota_atlas delegation path imports pandas and validates gene_name/gene_id."""
+    import sys
+    import types
+    import anndata as ad
+    import pandas as pd
+
+    X = sp.csr_matrix(np.ones((4, 4), dtype=np.float32))
+    obs = pd.DataFrame({"donor": ["D0", "D0", "D1", "D1"]}, index=[f"c{i}" for i in range(4)])
+
+    def make_stub_module(gnames, gids):
+        mod = types.ModuleType("panbiota_pbx")
+        class _FakePbx:
+            def __init__(self, path):
+                self.path = path
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def to_anndata(self, load_counts=True):
+                return ad.AnnData(
+                    X=X.copy(),
+                    obs=obs.copy(),
+                    var=pd.DataFrame({"gene_name": gnames}, index=pd.Index(gids, name="gene_id")),
+                )
+        mod.open_pbx = _FakePbx
+        return mod
+
+    dummy = tmp_path / "delegated.pbx"
+    dummy.write_bytes(b"PBX1")
+
+    # 1. All unique symbols succeed cleanly (previously crashed with NameError: pd)
+    monkeypatch.setitem(sys.modules, "panbiota_pbx", make_stub_module(["CD3D", "MS4A1", "NKG7", "LYZ"], ["G1", "G2", "G3", "G4"]))
+    a_uniq = fl.read_pbx(dummy, as_anndata=True)
+    assert list(a_uniq.var_names) == ["CD3D", "MS4A1", "NKG7", "LYZ"]
+    assert list(a_uniq.var["gene_id"]) == ["G1", "G2", "G3", "G4"]
+
+    # 2. Duplicate gene/name with distinct gene_id disambiguates deterministically
+    monkeypatch.setitem(sys.modules, "panbiota_pbx", make_stub_module(["CD3D", "Y_RNA", "Y_RNA", ""], ["G1", "E1", "E2", "E3"]))
+    a_dup = fl.read_pbx(dummy, as_anndata=True)
+    assert list(a_dup.var_names) == ["CD3D", "Y_RNA_E1", "Y_RNA_E2", "E3"]
+
+    # 3. Duplicate gene_id raises clean PbxError even when gene/name symbols are unique
+    monkeypatch.setitem(sys.modules, "panbiota_pbx", make_stub_module(["CD3D", "MS4A1", "NKG7", "LYZ"], ["G1", "G1", "G3", "G4"]))
+    with pytest.raises(_pbx.PbxError, match="Duplicate or empty gene/id"):
+        fl.read_pbx(dummy, as_anndata=True)

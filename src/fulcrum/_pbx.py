@@ -466,12 +466,10 @@ class PbxReader:
         if lat is not None:
             obsm["X_latent"] = lat
         X = self.read_counts_csr(force_gene_fallback=force_gene_fallback) if load_counts else None
-        gnames = self.gene_names()
-        if len(set(gnames)) != len(gnames):
-            seen_g: set[str] = set()
-            dups = sorted({g for g in gnames if g in seen_g or seen_g.add(g)})[:5]
-            raise PbxError(f"Duplicate gene/name entries in .pbx file: {dups}")
+        raw_gnames = self.gene_names()
+        has_gids = "gene/id" in self.blocks
         gids = self.gene_ids()
+        gnames = _disambiguate_gene_names(raw_gnames, gids if has_gids else None)
         a = ad.AnnData(
             X=X,
             obs=pd.DataFrame(obs, index=pd.Index(self.barcodes(), name="barcode")),
@@ -489,6 +487,45 @@ class PbxReader:
             )
         a.uns["pbx"] = {k: v for k, v in self.meta.items() if isinstance(v, (str, int, float))}
         return a
+
+
+def _disambiguate_gene_names(gene_names: list[str], gene_ids: list[str] | None) -> list[str]:
+    """Refuse duplicate ``gene/id`` entries and disambiguate duplicate/empty ``gene/name`` symbols via ``gene/id``.
+
+    Unique non-empty gene symbols remain untouched. Colliding or empty symbols become ``f"{name}_{gid}"``
+    (or ``gid`` when ``name`` is empty). Raises ``PbxError`` on repeated ``gene/id`` entries or when
+    duplicate ``gene/name`` entries cannot be uniquely disambiguated.
+    """
+    n = len(gene_names)
+    if gene_ids is not None:
+        if len(gene_ids) != n:
+            raise PbxError(f"gene/id length ({len(gene_ids)}) != gene/name length ({n})")
+        if len(set(gene_ids)) != n or "" in gene_ids:
+            seen_id: set[str] = set()
+            dups_id = sorted({g for g in gene_ids if g == "" or g in seen_id or seen_id.add(g)})[:5]
+            raise PbxError(f"Duplicate or empty gene/id entries in .pbx file: {dups_id}")
+    counts: dict[str, int] = {}
+    for g in gene_names:
+        counts[g] = counts.get(g, 0) + 1
+    if len(counts) == n and "" not in counts:
+        return gene_names
+    if gene_ids is None:
+        seen_g: set[str] = set()
+        dups = sorted({g for g in gene_names if g == "" or g in seen_g or seen_g.add(g)})[:5]
+        raise PbxError(f"Duplicate gene/name entries in .pbx file: {dups}")
+    out: list[str] = []
+    for name, gid in zip(gene_names, gene_ids):
+        if not name:
+            out.append(gid)
+        elif counts[name] > 1:
+            out.append(f"{name}_{gid}" if gid != name else name)
+        else:
+            out.append(name)
+    if len(set(out)) != n or "" in out:
+        seen_o: set[str] = set()
+        dups_o = sorted({g for g in out if g == "" or g in seen_o or seen_o.add(g)})[:5]
+        raise PbxError(f"Duplicate gene/name entries in .pbx file: {dups_o}")
+    return out
 
 
 def _scrub_held_back(adata):
@@ -521,11 +558,14 @@ def _read_single_pbx(source: Any, *, load_counts: bool = True, force_gene_fallba
                     with opener(os.fspath(source)) as pf:
                         a = pf.to_anndata() if mod_name == "panbiota_pbx" else pf.to_anndata(load_counts=load_counts)
                         if "gene_name" in a.var.columns:
+                            import pandas as pd
+
                             g_ext = list(a.var["gene_name"].astype(str))
-                            if len(set(g_ext)) != len(g_ext):
-                                raise PbxError("Duplicate gene/name entries in .pbx file")
-                            a.var["gene_id"] = a.var_names.astype(str)
-                            a.var_names = a.var["gene_name"].astype(str)
+                            gid_ext = list(a.var["gene_id"].astype(str)) if "gene_id" in a.var.columns else list(a.var_names.astype(str))
+                            g_clean = _disambiguate_gene_names(g_ext, gid_ext if gid_ext != g_ext else None)
+                            a.var["gene_id"] = gid_ext
+                            a.var["gene_name"] = g_clean
+                            a.var_names = pd.Index(g_clean, name="gene_name")
                         return _scrub_held_back(a)
             except ImportError:
                 pass

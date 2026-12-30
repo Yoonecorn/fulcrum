@@ -1,3 +1,8 @@
+## 0.21.1 - 2026-12-30
+
+### Surgical `.pbx` v1 duplicate-symbol disambiguation fix (zero solver/math changes)
+- **Ensembl/GENCODE duplicate `gene/name` disambiguation (`src/fulcrum/_pbx.py`, `tests/test_pbx.py`):** Replaced hard rejection of repeated `gene/name` symbols (which affected real human/mouse `.pbx` archives containing repeated Ensembl symbols such as `Y_RNA`, `U3`, `U6`) with deterministic `NAME_GENEID` disambiguation using distinct `gene/id` entries (leaving all unique symbols untouched), while refusing duplicate or empty `gene/id` entries cleanly via `PbxError`. Zero changes to abundance, alignment, expression, depth, or Cython solver modules.
+
 ## 0.21.0 - 2026-12-29
 
 ### Joint one-likelihood EM, matrix-free donor-space solver, exact all-pairs alignment, and hardened `.pbx` v1 ingestion
