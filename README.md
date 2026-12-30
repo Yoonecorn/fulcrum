@@ -1,6 +1,5 @@
 # Fulcrum
 
-[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/fulcrum/blob/main/paper/fulcrum.pdf)
 [![PyPI](https://img.shields.io/pypi/v/fulcrum-sc.svg)](https://pypi.org/project/fulcrum-sc/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
