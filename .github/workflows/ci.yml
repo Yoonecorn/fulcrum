@@ -36,11 +36,11 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, fulcrum-0, fulcrum-1]
+        shard: [core, fulcrum-0, fulcrum-1, fulcrum-2, fulcrum-3]
     env:
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
@@ -58,10 +58,10 @@ jobs:
           python -c "import fulcrum._stream as s; assert s.kernel is not None"
       - name: Run pytest shard (${{ matrix.shard }})
         env:
-          SHARD_ID: ${{ matrix.shard == 'fulcrum-1' && '1' || '0' }}
+          MATRIX_SHARD: ${{ matrix.shard }}
         run: |
           if [ "${{ matrix.shard }}" = "core" ]; then
             pytest -n auto --dist worksteal -v --ignore=tests/test_fulcrum.py
           else
-            python -c 'import os, subprocess, sys; sid=int(os.environ["SHARD_ID"]); p=subprocess.run([sys.executable,"-m","pytest","--collect-only","-q","tests/test_fulcrum.py"],capture_output=True,text=True,check=True); items=[l.strip() for l in p.stdout.splitlines() if "::test_" in l]; shard=[it for i,it in enumerate(items) if i%2==sid]; assert shard; subprocess.run([sys.executable,"-m","pytest","-n","auto","--dist","worksteal","-v",*shard],check=True)'
+            python -c 'import os, subprocess, sys; sid=int(os.environ["MATRIX_SHARD"].split("-")[-1]); p=subprocess.run([sys.executable,"-m","pytest","--collect-only","-q","tests/test_fulcrum.py"],capture_output=True,text=True,check=True); items=[l.strip() for l in p.stdout.splitlines() if "::test_" in l]; shard=[it for i,it in enumerate(items) if i%4==sid]; assert shard; subprocess.run([sys.executable,"-m","pytest","-n","auto","--dist","worksteal","-v",*shard],check=True)'
           fi
