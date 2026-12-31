@@ -1367,6 +1367,11 @@ class Look:
     p: np.ndarray
     doubt: np.ndarray
     expected: np.ndarray
+    connected: np.ndarray | None = None      # of every community: False if its two parts have no cell in common, so that it is none
+
+    def __post_init__(self):
+        if self.connected is None:
+            self.connected = np.ones(len(self.lbf), dtype=bool)
 
 
 class StateTest:
@@ -1444,12 +1449,13 @@ class StateTest:
             power = np.broadcast_to(shared_noise(merges, stop, lbf), (len(lbf), M - 1))
             expected, doubt, as_it = resolution_posterior(merges, parent, stop, power, lbf, np.broadcast_to(size, lbf.shape), lone_share(M))
         p = np.max([(1 + np.sum(d[1:].min(axis=1)[:, None] <= doubt[0] * (1 + 1e-9), axis=0)) / len(d) for d in (doubt, as_it)], axis=0)
-        return Look(states, parent, lbf[0], size, p, doubt[0], expected[0])
+        return Look(states, parent, lbf[0], size, p, doubt[0], expected[0], connected)
 
     def result(self, look: Look, qm, p: np.ndarray) -> StateChanges:
         """What is reported of a look with the leaves of qm. p: of every cell."""
         M, states, lbf, leaf, called = len(qm.leaf_masses), look.states, look.lbf, qm.cell_leaf_hard, p <= self.alpha
         def best(rank):                                              # from the top down: the best community at or above every node
+            rank = np.where(look.connected, rank, -np.inf)
             at = np.arange(len(lbf))
             for v in range(len(look.parent) - 1, -1, -1):
                 above = at[look.parent[v]] if look.parent[v] < len(look.parent) else v
@@ -1481,7 +1487,8 @@ class StateTest:
         hold a called cell; strongest: those with the strongest evidence for any of them."""
         states, G, M = look.states, look.states.X.shape[1], len(look.states.merges) + 1
         prior = lone_share(M)[0] if M > 1 else 0.5
-        nodes = np.union1d(np.flatnonzero(called & (look.lbf > math.log(1 / prior - 1))), strongest).astype(np.int64)            # rather changed than not
+        # Rather changed than not. With up to four leaves the prior is above one half: evidence of nothing, or against a change, is not enough then, either
+        nodes = np.union1d(np.flatnonzero(called & look.connected & (look.lbf > max(math.log(1 / prior - 1), 0.0))), strongest).astype(np.int64)
         lfc, alone, tested = (np.zeros((len(nodes), G), dtype=a) for a in (np.float32, np.float32, bool))
 
         empty_df = pd.DataFrame({
@@ -1567,6 +1574,8 @@ class StateTest:
             mine = mine[np.argsort(-odds[0, mine], kind="stable")]
             false = (len(null) - np.searchsorted(null, odds[0, mine]) + 1) / gene_sets
             q = np.minimum(np.minimum.accumulate((false / np.arange(1, len(mine) + 1))[::-1])[::-1], 1.0)
+            surely = lambda score: np.log(np.maximum(score, 1e-300)) - math.log(max(1.0 - float(share.sum()), 1.0 / len(some)))
+            q[surely(odds[0, mine]) <= 0] = 1.0                      # rather unchanged than changed: not called, however few reference sets come as far
             # genes that changed here, too, and more surely in another community apart from this one
             meets = (begin < end[k]) & (begin[k] < end)
             more = np.flatnonzero((at[0] != k) & (own[k] >= odds[0, mine[q <= self.alpha]].min(initial=np.inf)) & ~(own[meets] > own[k]).any(axis=0))
@@ -1574,7 +1583,7 @@ class StateTest:
             if not len(g):
                 continue
             table = {"community": nodes[keep[k]], "gene": some[g], "lfc": lfc[keep[k], some[g]] * self.per_unit,
-                     "evidence": np.log(np.maximum(score, 1e-300)) - math.log(max(1.0 - float(share.sum()), 1.0 / len(some))),
+                     "evidence": surely(score),
                      "fdr": np.concatenate([q, q[np.searchsorted(-odds[0, mine], -own[k, more])]])}
             rows.append(pd.DataFrame(table).sort_values("evidence", ascending=False, kind="stable"))
         return pd.concat(rows, ignore_index=True) if rows else empty_df

@@ -642,8 +642,6 @@ def _align_csr_columns(X: sparse.csr_matrix, src_names: list[str], target_names:
 
 def compute_sparse_pca(X: sparse.spmatrix, n_comps: int = 30) -> np.ndarray:
     """Deterministic zero-extra-dep log1p(1e4-normalized) PCA via ``scipy.sparse.linalg.svds``."""
-    from scipy.sparse.linalg import LinearOperator, svds
-
     X_csr = X.tocsr().astype(np.float64, copy=False)
     n_cells, n_genes = X_csr.shape
     k = min(int(n_comps), n_cells - 1, n_genes - 1)
@@ -664,6 +662,13 @@ def compute_sparse_pca(X: sparse.spmatrix, n_comps: int = 30) -> np.ndarray:
     def rmatvec(u):
         return X_norm_T.dot(u) - mean * float(np.sum(u))
 
+    return _leading_components((n_cells, n_genes), matvec, rmatvec, k)
+
+
+def _leading_components(shape: tuple[int, int], matvec, rmatvec, k: int) -> np.ndarray:
+    from scipy.sparse.linalg import LinearOperator, svds
+
+    n_cells, n_genes = shape
     op = LinearOperator((n_cells, n_genes), matvec=matvec, rmatvec=rmatvec, dtype=np.float64)
     v0 = np.ones(min(n_cells, n_genes), dtype=np.float64)
     u, s, _ = svds(op, k=k, v0=v0)
@@ -675,6 +680,57 @@ def compute_sparse_pca(X: sparse.spmatrix, n_comps: int = 30) -> np.ndarray:
         if u[idx_max, j] < 0.0:
             u[:, j] = -u[:, j]
     return (u * s[None, :]).astype(np.float32)
+
+
+AT_ONCE = 2 ** 21                # values of a piece: memory only
+
+
+def compute_streamed_pca(X, n_comps: int = 30, threads: int = 1) -> np.ndarray:
+    """compute_sparse_pca() of counts on disk, without a matrix of them in memory: they are held at about one byte each (CompactCSR), and brought to scale in pieces whenever they are needed.
+    Every sum is taken in the order of the cells, so that the result is that of the counts in memory up to rounding."""
+    from ._packed import CompactCSR, refuse_non_finite_matrix
+    from .quantize import bounded_map, worker_pool
+
+    packed = CompactCSR.ingest_backed(X)[0]
+    if packed is None:                                               # values that are not all counts stay on disk
+        refuse_non_finite_matrix(X)
+    else:
+        X = packed
+    n_cells, n_genes = (int(n) for n in X.shape)
+    k = min(int(n_comps), n_cells - 1, n_genes - 1)
+    if k < 1:
+        return np.zeros((n_cells, 0), dtype=np.float32)
+    per_cell = max((packed.nnz if packed is not None else n_cells * n_genes) // n_cells, 1)
+    step = max(AT_ONCE // per_cell, 1)
+
+    def piece(i: int) -> sparse.csr_matrix:
+        part = sparse.csr_matrix(X[i:i + step]).astype(np.float64)
+        total = np.asarray(part.sum(axis=1)).ravel()
+        part.data *= np.repeat(np.where(total > 0.0, 1e4 / np.maximum(total, 1e-12), 0.0), np.diff(part.indptr))
+        np.log1p(np.maximum(part.data, 0.0), out=part.data)
+        return part
+
+    with worker_pool(threads) as pool:
+        def each(work) -> Iterator:
+            return bounded_map(pool, threads, work, range(0, n_cells, step))
+
+        def by_gene(weight) -> np.ndarray:
+            """Of every gene the sum over the cells of its value times their weight."""
+            def weighted(i):
+                part = piece(i)
+                return part.indices, part.data * np.repeat(weight[i:i + step], np.diff(part.indptr))
+            so_far, genes = np.zeros(n_genes), np.arange(n_genes)
+            for at, value in each(weighted):                         # goes on from the sums so far, term by term
+                so_far = np.bincount(np.concatenate([genes, at]), np.concatenate([so_far, value]), n_genes)
+            return so_far
+
+        mean = by_gene(np.full(n_cells, 1.0 / n_cells))
+        return _leading_components(
+            (n_cells, n_genes),
+            lambda v: np.concatenate(list(each(lambda i: piece(i).dot(np.ravel(v))))) - float(np.dot(mean, np.ravel(v))),
+            lambda u: by_gene(np.ravel(u)) - mean * float(np.sum(u)),
+            k,
+        )
 
 
 def read_pbx(

@@ -55,7 +55,7 @@ jobs:
           CIBW_ARCHS_MACOS: ${{ matrix.arch }}
           CIBW_TEST_REQUIRES: "pytest scikit-learn"
           CIBW_ENVIRONMENT: "FULCRUM_REQUIRE_EXT=1"
-          CIBW_TEST_COMMAND: "python -c 'import fulcrum._stream as s; assert s.kernel is not None' && pytest -q {project}/tests/test_count_stream.py {project}/tests/test_v0200_milestone1.py"
+          CIBW_TEST_COMMAND: "python -c 'import fulcrum._stream as s; assert s.kernel is not None' && fulcrum --version && pytest -q {project}/tests/test_count_stream.py {project}/tests/test_v0200_milestone1.py"
       - uses: actions/upload-artifact@v4
         with:
           name: dist-wheels-${{ matrix.os }}-${{ matrix.arch }}

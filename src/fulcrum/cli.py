@@ -5,12 +5,15 @@ import argparse
 import sys
 from pathlib import Path
 
+from . import __version__
+
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="fulcrum",
         description="Fulcrum: zero-tuning continuous manifold differential abundance & state-shift testing.",
     )
+    p.add_argument("-V", "--version", action="version", version=f"fulcrum {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
     pf = sub.add_parser("fit", help="Fit Fulcrum on a .h5ad or .pbx single-cell cohort.")
     pf.add_argument("inputs", nargs="+", help="Input .h5ad path or one or more .pbx paths/URLs.")
@@ -33,54 +36,81 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-    if args.command == "fit":
-        import anndata as ad
-        import fulcrum as fl
-        from ._pbx import is_pbx_source
+def _wrong_out_dir(out: str) -> str | None:
+    """Why results cannot be written there: said before anything is computed."""
+    path = Path(out)
+    if out == "-":
+        return "-o names a directory for several files; results cannot be written to standard output"
+    if path.suffix.lower() in (".gz", ".tsv", ".csv", ".h5ad", ".pbx"):
+        return f"-o names a directory for several files, not a file: {out}"
+    for part in (path, *path.parents):
+        if part.exists() and not part.is_dir():
+            return f"-o must be a directory, but {part} is a file"
+    return None
 
-        src = args.inputs[0] if len(args.inputs) == 1 else list(args.inputs)
-        opened = None
-        if is_pbx_source(src):
-            data = src
-        else:
-            if len(args.inputs) != 1:
-                parser.error("Multiple input files are supported only for .pbx archives.")
-            opened = ad.read_h5ad(args.inputs[0], backed="r" if args.backed else None)
-            data = opened
+
+def _fail(message: object) -> int:
+    print("fulcrum fit: error: " + " ".join(str(message).split()), file=sys.stderr)
+    return 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    wrong = _wrong_out_dir(args.out_dir)
+    if wrong:
+        return _fail(wrong)
+
+    import anndata as ad
+    import fulcrum as fl
+    from patsy import PatsyError
+    from ._pbx import is_pbx_source
+
+    def why(exc: Exception) -> str:
+        return str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc) or type(exc).__name__
+
+    src, opened = args.inputs[0] if len(args.inputs) == 1 else list(args.inputs), None
+    for path in args.inputs:
+        if "://" not in path and not Path(path).is_file():
+            return _fail(f"no such file: {path}")
+    if not is_pbx_source(src):
+        if len(args.inputs) != 1:
+            return _fail("several inputs are supported only if all of them are .pbx archives")
         try:
-            res = fl.fit(
-                data,
-                design=args.design,
-                sample_key=args.sample_key,
-                contrast=args.contrast,
-                use_rep=args.use_rep,
-                layer=args.layer,
-                test_intrinsic=args.test_intrinsic,
-                align=args.align,
-                alpha=args.alpha,
-                seed=args.seed,
-                device=args.device,
-                block_key=args.block_key,
-                label_key=args.label_key,
-                allow_separate_latents=args.allow_separate_latents,
-                n_threads=args.n_threads,
-            )
-            out_dir = Path(args.out_dir)
-            out_dir.mkdir(parents=True, exist_ok=True)
-            res.leaf_table.to_csv(out_dir / "leaf_table.tsv", sep="	", index=False)
-            obs_idx = opened.obs_names if opened is not None else None
-            res.to_obs_df(index=obs_idx).to_csv(out_dir / "obs.tsv", sep="	")
-            if res.states is not None or res.intrinsic is not None:
-                res.gene_table(top_n=200).to_csv(out_dir / "gene_table.tsv", sep="	", index=False)
-            res.save(out_dir / "result")
-        finally:
-            if opened is not None and getattr(opened, "isbacked", False):
-                opened.file.close()
-        return 0
-    return 1
+            opened = ad.read_h5ad(src, backed="r" if args.backed else None)
+        except Exception as exc:                                     # whatever a broken file makes of the reader
+            return _fail(f"{src} cannot be read as .h5ad: {why(exc)}")
+    try:
+        res = fl.fit(
+            src if opened is None else opened,
+            design=args.design,
+            sample_key=args.sample_key,
+            contrast=args.contrast,
+            use_rep=args.use_rep,
+            layer=args.layer,
+            test_intrinsic=args.test_intrinsic,
+            align=args.align,
+            alpha=args.alpha,
+            seed=args.seed,
+            device=args.device,
+            block_key=args.block_key,
+            label_key=args.label_key,
+            allow_separate_latents=args.allow_separate_latents,
+            n_threads=args.n_threads,
+        )
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        res.leaf_table.to_csv(out_dir / "leaf_table.tsv", sep="\t", index=False)
+        obs_idx = opened.obs_names if opened is not None else None
+        res.to_obs_df(index=obs_idx).to_csv(out_dir / "obs.tsv", sep="\t")
+        if res.states is not None or res.intrinsic is not None:
+            res.gene_table(top_n=200).to_csv(out_dir / "gene_table.tsv", sep="\t", index=False)
+        res.save(out_dir / "result")
+    except (ValueError, KeyError, OSError, PatsyError) as exc:       # wrong inputs or names; anything else is a fault of the program, and shows where it is
+        return _fail(why(exc))
+    finally:
+        if opened is not None and getattr(opened, "isbacked", False):
+            opened.file.close()
+    return 0
 
 
 if __name__ == "__main__":

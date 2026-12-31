@@ -9,11 +9,15 @@ Usage:
       and zero-pickle save()/load() parity.
 
   python3 benchmarks/reproduce.py --all --data-dir ./data
-      Downloads public open single-cell datasets directly from CELLxGENE Discover into --data-dir
-      (Wilk et al. COVID-19 PBMC, Perez et al. 1.26M Lupus PBMC, Tabula Muris Senis, Kong et al.
-      Crohn's IBD) and runs real-cohort permutation nulls, 3x UMI-thinned depth controls,
-      label-free vs annotated cell-type shifts, backed 1.26M memory streaming, large-scale timing,
-      and optional installed incumbent comparators (propeller, edgeR, miloR, CNA, MELD).
+      Runs --quick, then downloads two public cohorts from CELLxGENE Discover into --data-dir:
+        - Wilk et al. COVID-19 PBMC (~45k cells): donor-label permutation nulls, healthy donors with
+          half of them thinned to a third of their molecules, and the disease contrast with and
+          without annotated cell types (beside propeller, if R and speckle are installed).
+        - Perez et al. lupus PBMC (1.26M cells, 274 donors): one fit from disk, with its run time and
+          peak memory. It takes over an hour and about 18 GB of RAM.
+      Last, it times one million simulated cells without counts.
+
+Both modes need nothing but `pip install fulcrum-sc`.
 """
 from __future__ import annotations
 
@@ -34,7 +38,6 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
-from sklearn.metrics import average_precision_score, f1_score
 
 import fulcrum as fl
 from fulcrum import FulcrumResult
@@ -56,21 +59,21 @@ PUBLIC_DATASETS = {
         "fallback_url": "https://datasets.cellxgene.cziscience.com/c55dc602-d168-4d15-acc1-5de4f2f5d551.h5ad",
         "filename": "perez_lupus_1260k.h5ad",
     },
-    "tms_marrow": {
-        "description": "Tabula Muris Senis Bone Marrow (~40.2k cells)",
-        "collection_id": "0b9d8a04-bb9d-44da-aa27-705bb65b54eb",
-        "dataset_id": "0bd1a1de-3aee-40e0-b2ec-86c7a30c7149",
-        "fallback_url": "https://datasets.cellxgene.cziscience.com/88dcbe63-d6eb-4fae-9362-e21b98365a42.h5ad",
-        "filename": "tms_bone_marrow.h5ad",
-    },
-    "kong_ibd": {
-        "description": "Kong et al. Crohn's IBD TI Immune (~201k cells)",
-        "collection_id": "5c868b6f-62c5-4532-9d7f-a346ad4b50a7",
-        "dataset_id": "a37f857c-779f-464e-9310-3db43a1811e7",
-        "fallback_url": "https://datasets.cellxgene.cziscience.com/c2f4e272-b36c-4794-a215-711d84d3112a.h5ad",
-        "filename": "kong_crohns_ti_immune.h5ad",
-    },
 }
+
+
+def average_precision_score(y_true: np.ndarray, scores: np.ndarray) -> float:
+    """Area under the steps of the precision-recall curve; cells of one score are called together."""
+    order = np.argsort(-np.asarray(scores, dtype=np.float64), kind="stable")
+    y, s = np.asarray(y_true)[order].astype(np.int64), np.asarray(scores, dtype=np.float64)[order]
+    last = np.r_[np.flatnonzero(np.diff(s)), len(s) - 1]
+    hits = np.cumsum(y)[last]
+    return float(np.sum(np.diff(hits, prepend=0) * hits / (last + 1)) / max(int(y.sum()), 1))
+
+
+def f1_score(y_true: np.ndarray, called: np.ndarray) -> float:
+    y, c = np.asarray(y_true, dtype=bool), np.asarray(called, dtype=bool)
+    return float(2 * np.sum(y & c) / max(int(y.sum()) + int(c.sum()), 1))
 
 
 def _vmhwm_mib() -> float:
@@ -331,33 +334,6 @@ def _extract_raw_counts_matrix(adata):
     return adata.X, adata.var_names
 
 
-def _probe_optional_incumbents() -> dict:
-    """Detect optional incumbent packages cleanly and print exact install hints if absent."""
-    status = {}
-    for pkg, hint in (
-        ("cna", "pip install cna"),
-        ("meld", "pip install meld"),
-    ):
-        try:
-            __import__(pkg)
-            status[pkg] = {"installed": True}
-        except ImportError:
-            status[pkg] = {"installed": False, "install_hint": hint}
-    rscript = shutil.which("Rscript")
-    for rpkg, hint in (
-        ("speckle", 'Rscript -e "BiocManager::install(\'speckle\')"  # propeller'),
-        ("edgeR", 'Rscript -e "BiocManager::install(\'edgeR\')"'),
-        ("miloR", 'Rscript -e "BiocManager::install(\'miloR\')"'),
-    ):
-        if not rscript:
-            status[rpkg] = {"installed": False, "install_hint": hint}
-            continue
-        p = subprocess.run([rscript, "-e", f"quit(status=ifelse(requireNamespace('{rpkg}', quietly=TRUE), 0, 1))"],
-                           capture_output=True)
-        status[rpkg] = {"installed": p.returncode == 0, **({} if p.returncode == 0 else {"install_hint": hint})}
-    return status
-
-
 def _run_propeller_if_installed(donor_ids: np.ndarray, labels: np.ndarray, cond_by_donor: dict[str, str]) -> dict | None:
     if not shutil.which("Rscript"):
         return None
@@ -383,15 +359,13 @@ def _run_propeller_if_installed(donor_ids: np.ndarray, labels: np.ndarray, cond_
 
 
 def run_all(data_dir: Path, *, n_perms: int = 10, n_thin: int = 10) -> dict:
-    """Full public open benchmark suite downloading CELLxGENE Discover datasets into data_dir."""
+    """The quick suite, two public cohorts from CELLxGENE Discover, downloaded into data_dir, and a million simulated cells."""
     t_start = time.perf_counter()
     quick = run_quick()
-    incumbents = _probe_optional_incumbents()
     out: dict = {
         "mode": "all",
         "fulcrum_version": fl.__version__,
         "quick": quick,
-        "optional_incumbents": incumbents,
         "public_cohorts": {},
         "scaling": {},
     }
@@ -550,7 +524,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Reproduce Fulcrum open benchmarks and negative controls.")
     grp = parser.add_mutually_exclusive_group(required=True)
     grp.add_argument("--quick", action="store_true", help="Run self-contained <60 s benchmark and 5-class null suite (zero downloads).")
-    grp.add_argument("--all", action="store_true", help="Download public CELLxGENE Discover datasets and run full open suite.")
+    grp.add_argument("--all", action="store_true", help="Also download two public CELLxGENE Discover cohorts and run on them.")
     parser.add_argument("--data-dir", type=Path, default=Path("./data"), help="Cache directory for public dataset downloads (--all).")
     parser.add_argument("--out", type=Path, default=None, help="Output JSON path (default: benchmarks/reproduce_results.json).")
     parser.add_argument("--n-perms", type=int, default=10, help="Number of donor-label permutations per real cohort (--all).")

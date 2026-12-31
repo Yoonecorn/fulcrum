@@ -1,13 +1,13 @@
 # Fulcrum
 
 [![PyPI](https://img.shields.io/pypi/v/fulcrum-sc.svg)](https://pypi.org/project/fulcrum-sc/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/openevidence/fulcrum/blob/main/LICENSE)
 
 Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
 
 Fulcrum finds which cell populations change in abundance and which change their gene expression across donors in single-cell studies, without requiring pre-defined clusters or dataset-specific tuning.
 
-![Fulcrum overview: accuracy against existing methods, null calibration under unequal depth, optional cell-type labels, and million-cell memory scaling](figures/fulcrum_overview.png)
+![Fulcrum overview: accuracy against existing methods, null calibration under unequal depth, optional cell-type labels, and million-cell memory scaling](https://raw.githubusercontent.com/openevidence/fulcrum/main/figures/fulcrum_overview.png)
 
 *Overview figure. **A**, Mean AUPRC on 16 held-out cohorts (>1.5M cells, 160 planted studies) and false-alarm rate across 32 unchanged studies (reference blind benchmark measured on v0.21.0). **B**, False-alarm rates across donor shuffles, 3× read-depth gaps, and simulated multi-group controls with 95% Wilson intervals; on the 80 held-out donor shuffles, Fulcrum called 8 abundance false alarms (propeller called 4); not shown is a 3-vs-12 unequal-variance expression control at 14% (see Important Usage Notes). **C**, Fulcrum, propeller, and edgeR given the same cell-type labels across 46 held-out public cohorts (4M cells, 273 studies), alongside label-free Fulcrum. **D**, Peak memory and run time on CPU with zero temporary disk files; only the lupus atlas is real data (1M-cell row measured on v0.21.0; in-memory 45.1 GiB reference measured on v0.19.0, where backed mode used 12.6 GiB with identical gene calls).*
 
@@ -75,7 +75,13 @@ res = fl.fit_arrays(
 
 ## Headline Results
 
-Reproduce all open benchmarks and negative controls: `python3 benchmarks/reproduce.py --quick` (self-contained, <1 min) or `python3 benchmarks/reproduce.py --all --data-dir ./data` (downloads public datasets).
+To check an installation yourself, clone this repository and run any of these; none needs more than `pip install fulcrum-sc`:
+
+- `python3 benchmarks/reproduce_public.py`: planted changes, negative controls and exact reproducibility, on simulated cohorts (one to two minutes).
+- `python3 benchmarks/reproduce.py --quick`: a second simulated suite with stricter controls (about a minute).
+- `python3 benchmarks/reproduce.py --all --data-dir ./data`: also downloads two public cohorts, Wilk COVID-19 and the Perez lupus atlas (over an hour, about 18 GB of RAM).
+
+The held-out comparisons in the table are not part of these scripts.
 
 | Benchmark | Fulcrum | Reference / Comparator |
 |---|---|---|
@@ -85,7 +91,7 @@ Reproduce all open benchmarks and negative controls: `python3 benchmarks/reprodu
 | Multi-group expression (simulated 3–4 arm controls) | **5%** null alarms, **100%** planted recall | Exact multi-group quadratic contrast |
 | Perez lupus atlas (1.26M cells, 274 donors, 30k genes) | **17.7 GiB** backed RAM, 0 temp files | 45.1 GiB in-memory on v0.19.0 (2.5× memory reduction) |
 
-The held-out, annotated, and multi-group rows were measured on earlier releases and not repeated on this one. In the figure above, the same is true of panels A and C, the held-out and simulated rows of panel B, and the 1M-cell row and in-memory reference in panel D.
+The held-out, annotated, and multi-group rows were measured on earlier releases, and the other two on the release before this one; none was repeated on this one, which changes no abundance result. In the figure above, the same is true of panels A and C, the held-out and simulated rows of panel B, and the 1M-cell row and in-memory reference in panel D.
 
 ## How It Works
 
@@ -95,7 +101,7 @@ $$
 \tilde{v}_m \propto \left(1 - e^{-N_{\text{eff}} \omega_m}\right) \frac{D_{\text{eff}}(m)}{D} \left(e^{-2 \tau_{\text{comp}} L}\right)_{mm}
 $$
 
-Donor-level abundance shifts are scored across all 32 trees using multi-scale empirical-Bayes moderation, evidence that weighs each population beside its closest relative, and a wild cluster bootstrap that accounts for shared donor noise, while intrinsic gene-expression shifts are calibrated by donor-label permutations with per-population gene attribution. See [docs/DEPTH_AND_EXPRESSION.md](docs/DEPTH_AND_EXPRESSION.md) for the mathematical details.
+Donor-level abundance shifts are scored across all 32 trees using multi-scale empirical-Bayes moderation, evidence that weighs each population beside its closest relative, and a wild cluster bootstrap that accounts for shared donor noise, while intrinsic gene-expression shifts are calibrated by donor-label permutations with per-population gene attribution. See [docs/DEPTH_AND_EXPRESSION.md](https://github.com/openevidence/fulcrum/blob/main/docs/DEPTH_AND_EXPRESSION.md) for the mathematical details.
 
 ## Important Usage Notes
 
@@ -103,12 +109,14 @@ Donor-level abundance shifts are scored across all 32 trees using multi-scale em
 - **Use `labels=` / `label_key=` only with trusted annotations.** Supplying cell-type labels improves accuracy when the biological shift aligns with those boundaries. When labels are uncertain or noisy, use the default label-free setting (`label_key=None`).
 - **Multi-file `.pbx` inputs with separate embeddings.** When passing a list of `.pbx` files with per-file `latent` embeddings, Fulcrum omits them by default with a warning and computes one shared embedding from counts, by [Meniscus](https://github.com/openevidence/meniscus) if version 0.23.0 or later is installed and by PCA if not (pass `allow_separate_latents=True` only when files already share an aligned embedding).
 - **Few, very variable donors on one side.** With three such donors against twelve steadier ones, 14% of simulated studies without any change still had a false expression call, and few of the genes that did change were named.
-- **Closely related populations.** When one population changes strongly, an unchanged close relative can be called with it; check effect sizes before reading a border as a change.
-- **Very small cohorts and majority shifts.** Singleton-arm designs abstain cleanly when the design cannot support a valid test, and Fulcrum warns via `result.alt_reference_lfc_shift` whenever no single baseline holds a majority of reference weight.
+- **Neighboring populations.** When one population changes strongly, an unchanged one that overlaps it, even slightly, can be called with it. Check effect sizes before reading a border as a change.
+- **Expression calls depend on the seed in large, mixed cohorts.** Between two seeds, up to 13% of cells in a COVID-19 blood cohort and up to 46% in a three-group gut cohort changed their expression call. Run several seeds, keep what is called in most of them, and rely on the top genes more than on exact borders. Abundance calls vary much less.
+- **When most cells shift, the baseline can be wrong.** Proportions alone cannot tell a growing majority from a shrinking minority. In two of six planted studies in which more than half of the cells shifted, nearly all called cells were unchanged ones. Fulcrum warns via `result.alt_reference_lfc_shift` when no baseline holds a majority of the reference weight, but not in every such case.
+- **Very small cohorts.** Designs with a single donor on one side abstain when they cannot support a valid test.
 
 ## Citation & Links
 
-Full version history and historical release notes live in [CHANGELOG.md](CHANGELOG.md). For citation details see [CITATION.cff](CITATION.cff):
+Full version history and historical release notes live in [CHANGELOG.md](https://github.com/openevidence/fulcrum/blob/main/CHANGELOG.md). For citation details see [CITATION.cff](https://github.com/openevidence/fulcrum/blob/main/CITATION.cff):
 
 ```bibtex
 @software{tarashansky2026fulcrum,

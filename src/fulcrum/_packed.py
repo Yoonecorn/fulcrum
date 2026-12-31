@@ -166,6 +166,26 @@ def _hdf5_nnz_hint(X) -> int | None:
     return None
 
 
+def refuse_non_finite(values: np.ndarray) -> None:
+    """Expression values may be anything but NaN or infinite, whether they are counts or not, in memory or on disk."""
+    if np.issubdtype(values.dtype, np.floating) and not np.isfinite(values).all():
+        raise ValueError("X_expr contains NaN or infinite values.")
+
+
+def refuse_non_finite_matrix(X) -> None:
+    """The same for all values of a matrix: sparse, dense, or on disk, which is read piece by piece."""
+    if isinstance(X, (CompactCSR, ThinnedView)):                     # whole numbers
+        return
+    group = getattr(X, "group", None)
+    if sp.issparse(X) or (group is not None and "data" in group):
+        X = X.data if sp.issparse(X) else group["data"]
+    if np.issubdtype(X.dtype, np.floating):
+        step = max(2 ** 22 // max(int(np.prod(X.shape[1:])), 1), 1)
+        for i in range(0, X.shape[0], step):
+            part = X[i:i + step]
+            refuse_non_finite(np.asarray(part.data if sp.issparse(part) else part))
+
+
 class CompactCSR:
     """Read-only, lossless 1-byte pair-encoded flat in-memory CSR matrix.
 

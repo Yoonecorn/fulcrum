@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import warnings
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
@@ -15,10 +16,12 @@ class CountBuild(build_ext):
     def build_extensions(self):
         # Preserve the multiply / add order of the NumPy molecule ranks and recurrences.
         flags = ["/fp:strict"] if self.compiler.compiler_type == "msvc" else [
-            "-fno-fast-math", "-ffp-contract=off",
+            "-fno-fast-math", "-ffp-contract=off", "-g0",
         ]
         for extension in self.extensions:
             extension.extra_compile_args = flags
+            if sys.platform.startswith("linux"):
+                extension.extra_link_args = ["-s"]                   # no debug symbols: 1 to 1.5 instead of 6 to 10 MB
         super().build_extensions()
 
     def run(self):

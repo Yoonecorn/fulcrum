@@ -15,8 +15,8 @@ import scipy.sparse as sp
 
 from .abundance import changes
 from .calibration import exact_permutation_space_info
-from ._packed import CompactCSR, ThinnedView
-from ._pbx import compute_sparse_pca, is_pbx_source, read_pbx
+from ._packed import CompactCSR, ThinnedView, refuse_non_finite, refuse_non_finite_matrix
+from ._pbx import compute_sparse_pca, compute_streamed_pca, is_pbx_source, read_pbx
 from .depth import _COMPACT_LOOKS, both_sides_alike, mixed, within_blocks
 from .expression import StateChanges, StateTest, in_rows
 from .forest import Forest, Look, bring_together
@@ -135,6 +135,7 @@ class FulcrumResult:
             uns["state_n_draws_used"] = int(self.states.sets)
             uns["state_communities"] = self.states.communities.copy()
             uns["state_community_holds"] = self.states.holds.copy()
+            uns["state_genes"] = self.gene_table(top_n=len(self.states.genes))
             if expression_source is not None:
                 uns["expression_source"] = expression_source
         if self.intrinsic is not None:
@@ -153,6 +154,7 @@ class FulcrumResult:
             "fulcrum_da_score": np.asarray(self.da_score),
             "fulcrum_da_sig": np.asarray(self.da_sig, dtype=bool),
             "fulcrum_leaf_id": np.asarray(self.manifold.cell_leaf_hard, dtype=np.int32),
+            "fulcrum_leaf": np.asarray(self.manifold.cell_leaf_hard, dtype=np.int32),            # the same, by the name that fit() gave it at first
             "fulcrum_birth_index": np.asarray(self.birth_index),
             "fulcrum_normal_disp": np.asarray(self.normal_disp),
         }
@@ -619,6 +621,7 @@ def _detect_non_count_matrix(X_expr) -> tuple[bool, str]:
     lo, hi = np.inf, -np.inf
     for blk in blocks:
         arr = np.asarray(blk.data) if sp.issparse(blk) else np.asarray(blk)
+        refuse_non_finite(arr)
         if np.issubdtype(arr.dtype, np.floating) and not (np.isfinite(arr).all() and (arr >= 0).all() and np.array_equal(arr, np.floor(arr))):
             return True, "expression matrix contains non-integer or negative values"
         nz = arr[arr != 0]
@@ -715,7 +718,7 @@ def _by_name(qm: QuantizedManifold, names: np.ndarray) -> QuantizedManifold:
 
 
 def _probe_is_raw_counts(M) -> bool:
-    """Fast backed-safe check whether M looks like a non-trivial non-negative integer raw UMI count matrix."""
+    """Fast backed-safe check whether M looks like a non-trivial non-negative integer raw UMI count matrix. Counts with NaN among them do: so they are taken, and refused, not passed over."""
     if M is None or not hasattr(M, "shape") or len(M.shape) != 2 or M.shape[0] == 0 or M.shape[1] == 0:
         return False
     n_probe = min(int(M.shape[0]), 1024)
@@ -727,7 +730,8 @@ def _probe_is_raw_counts(M) -> bool:
     if arr.size == 0:
         return False
     if np.issubdtype(arr.dtype, np.floating):
-        if not (np.isfinite(arr).all() and (arr >= 0).all() and np.array_equal(arr, np.floor(arr))):
+        arr = arr[np.isfinite(arr)]
+        if not ((arr >= 0).all() and np.array_equal(arr, np.floor(arr))):
             return False
     elif np.issubdtype(arr.dtype, np.integer):
         if int(np.min(arr)) < 0:
@@ -763,7 +767,9 @@ def _auto_embed_from_counts(X, sample_ids, *, device: str, seed: int, n_threads:
             except (ValueError, RuntimeError) as exc:
                 why = f"Meniscus gave no embedding of these counts ({str(exc) or type(exc).__name__})"
         warnings.warn(f"{why}; using sparse PCA instead.", UserWarning, stacklevel=3)
-    return compute_sparse_pca(X if sp.issparse(X) else sp.csr_matrix(X[:]), n_comps=30), "X_pca"
+    if sp.issparse(X) or isinstance(X, np.ndarray):
+        return compute_sparse_pca(X if sp.issparse(X) else sp.csr_matrix(X), n_comps=30), "X_pca"
+    return compute_streamed_pca(X, n_comps=30, threads=_cpu_worker_budget() if n_threads is None else _cpu_worker_budget(n_threads)), "X_pca"
 
 
 def _extract_design_obs_columns(design: str, obs_columns, sample_key: str, block_key: str | None) -> list[str]:
@@ -880,25 +886,34 @@ def _fit_arrays_impl(
     if n_draws is not None:
         if isinstance(n_draws, bool) or not (isinstance(n_draws, (int, np.integer)) and int(n_draws) >= 1):
             raise ValueError(f"n_draws must be None or an integer >= 1, got {n_draws!r}")
-    Z_chk = np.asarray(Z)
-    _input_sha256 = _compute_input_sha256(Z_chk, sample_ids, design, contrast, X_expr, seed, alpha, align, sample_blocks, labels=labels)
+    Z_chk = np.asarray(Z.toarray() if sp.issparse(Z) else Z)
     if Z_chk.ndim != 2:
         raise ValueError(f"Embedding Z must be 2D (N, K), got shape {Z_chk.shape}")
+    if len(Z_chk) == 0:
+        raise ValueError("There are no cells: Z has no rows.")
+    if len(sample_ids) != len(Z_chk):
+        raise ValueError(f"sample_ids must name the sample of every cell: there are {len(sample_ids)} for {len(Z_chk)} cells.")
+    _n_unnamed = int(np.sum(pd.isna(np.asarray(sample_ids, dtype=object))))
+    if _n_unnamed:
+        raise ValueError(f"sample_ids contains {_n_unnamed} missing (NaN or None) values; leave out cells with missing sample IDs.")
+    if X_expr is not None:
+        if X_expr.shape[0] != len(Z_chk):
+            raise ValueError(f"X_expr must have a row for every cell: there are {X_expr.shape[0]} for {len(Z_chk)} cells.")
+        if gene_names is not None and len(gene_names) != X_expr.shape[1]:
+            raise ValueError(f"gene_names must name every column of X_expr: there are {len(gene_names)} for {X_expr.shape[1]} genes.")
+    _input_sha256 = _compute_input_sha256(Z_chk, sample_ids, design, contrast, X_expr, seed, alpha, align, sample_blocks, labels=labels)
     if not np.all(np.isfinite(Z_chk)):
         raise ValueError("Embedding Z contains NaN or infinite values. Clean or impute before calling fulcrum.")
 
-    # Safe finiteness check supporting sparse, dense, AND backed ('r') AnnData / h5py datasets!
-    if test_intrinsic and X_expr is not None:
-        if sp.issparse(X_expr):
-            if not np.all(np.isfinite(X_expr.data)):
-                raise ValueError("X_expr contains NaN or infinite values.")
-        elif isinstance(X_expr, np.ndarray):
-            if not np.all(np.isfinite(X_expr)):
-                raise ValueError("X_expr contains NaN or infinite values.")
+    # What is on disk is looked at while it is read, below, unless it is not read
+    if sp.issparse(X_expr) or isinstance(X_expr, np.ndarray) or (X_expr is not None and Z_chk.shape[1] == 0):
+        refuse_non_finite_matrix(X_expr)
 
     donor_names, donor = np.unique(np.asarray(sample_ids, dtype=str), return_inverse=True)
     meta_str = sample_meta.copy()
     meta_str.index = meta_str.index.astype(str)
+    if meta_str.index.has_duplicates:
+        raise ValueError(f"sample_meta must have one row for every sample; its index repeats {meta_str.index[meta_str.index.duplicated()].unique().tolist()[:5]}")
     missing = [d for d in donor_names if d not in meta_str.index]
     if missing:
         raise ValueError(f"Sample IDs missing from sample_meta: {missing[:5]}")
@@ -999,6 +1014,8 @@ def _fit_arrays_impl(
         _packed_x, _is_nc, _nc_reason = CompactCSR.ingest_backed(X_expr)
         if not _is_nc and _packed_x is not None:
             X_expr = _packed_x
+        else:
+            refuse_non_finite_matrix(X_expr)                         # reading ended at the first value that is no count
     elif isinstance(X_expr, CompactCSR):
         _is_nc, _nc_reason = False, ""
     else:
@@ -1326,6 +1343,8 @@ def fit(
     elif copy:
         adata = adata.copy()
 
+    if adata.shape[0] == 0:
+        raise ValueError("There are no cells: adata has no rows.")
     _Z_auto: np.ndarray | None = None
     if use_rep is None:
         _rep_cands = (
@@ -1345,6 +1364,8 @@ def fit(
             elif adata.X is not None and adata.shape[0] > 1 and adata.shape[1] > 1 and (_from_pbx or _probe_is_raw_counts(adata.X)):
                 _pca_src = adata.X
             if _pca_src is not None and adata.shape[0] > 1 and _pca_src.shape[1] > 1:
+                if sp.issparse(_pca_src) or isinstance(_pca_src, np.ndarray):
+                    refuse_non_finite_matrix(_pca_src)
                 _known = sample_key in adata.obs and not adata.obs[sample_key].isna().any()             # if not, that is refused below
                 _Z_auto, use_rep = _auto_embed_from_counts(
                     _pca_src, adata.obs[sample_key].astype(str).to_numpy() if _known else None, device=device, seed=seed, n_threads=n_threads,
@@ -1384,7 +1405,8 @@ def fit(
             "filter or impute cells with missing sample IDs before calling fit()."
         )
 
-    _Z_raw = _Z_auto if _Z_auto is not None else np.asarray(adata.obsm[use_rep])
+    _Z_raw = _Z_auto if _Z_auto is not None else adata.obsm[use_rep]
+    _Z_raw = np.asarray(_Z_raw.toarray() if sp.issparse(_Z_raw) else _Z_raw)
     Z = _Z_raw if _Z_raw.dtype == np.float64 else _Z_raw.astype(np.float32, copy=False)
     sample_ids = _s_col.astype(str).to_numpy()
 
@@ -1497,57 +1519,9 @@ def fit(
 
     # Write results cleanly into adata.obs and adata.uns when not backed read-only
     if not _from_pbx and not getattr(adata, "isbacked", False):
-        adata.obs["fulcrum_da_lfc"] = res.da_lfc
-        adata.obs["fulcrum_da_fdr"] = res.da_fdr
-        adata.obs["fulcrum_da_score"] = res.da_score
-        if res.da_neglog10_p is not None:
-            adata.obs["fulcrum_da_neglog10_p"] = res.da_neglog10_p
-        adata.obs["fulcrum_da_sig"] = res.da_sig
-        adata.obs["fulcrum_birth_index"] = res.birth_index
-        adata.obs["fulcrum_normal_disp"] = res.normal_disp
-        if res.state_score is not None:
-            adata.obs["fulcrum_state_score"] = res.state_score
-            adata.obs["fulcrum_state_fdr"] = res.state_fdr
-            adata.obs["fulcrum_state_sig"] = res.state_sig
-            adata.obs["fulcrum_state_mag"] = res.state_mag
-        if res.states is not None:
-            adata.obs["fulcrum_state_doubt"] = res.state_doubt
-            adata.obs["fulcrum_state_community"] = res.state_community
-            adata.obs["fulcrum_leaf"] = res.manifold.cell_leaf_hard
-        adata.uns["fulcrum"] = {
-            "contrast_name": res.contrast_name,
-            "calibration_regime": res.calibration_regime,
-            "did_align": res.did_align,
-            "n_leaves": res.n_leaves,
-            "q_star": res.q_star,
-            "pi0_hat": res.pi0_hat,
-            "c_hat_log2": res.c_hat_log2,
-            "tau_comp": res.tau_comp,
-            "elapsed_s": res.elapsed_s,
-            "p_min_attainable": res.p_min_attainable,
-            "design_underpowered_for_alpha": res.design_underpowered_for_alpha,
-            "n_draws_used": res.n_draws_used,
-            "mc_se_q": res.mc_se_q,
-            "mc_se_lfdr": res.mc_se_lfdr,
-            "n_draws_capped": res.n_draws_capped,
-            "reference_weight_share": res.reference_weight_share,
-            "intrinsic_skipped_non_count": bool(res.intrinsic_skipped_non_count),
-            **({"intrinsic_skipped_reason": str(res.intrinsic_skipped_reason)} if res.intrinsic_skipped_reason is not None else {}),
-            **({"alt_reference_lfc_shift": float(res.alt_reference_lfc_shift)} if res.alt_reference_lfc_shift is not None else {}),
-            "leaf_table": res.leaf_table,
-        }
-        if res.states is not None:
-            adata.uns["fulcrum"]["state_n_draws_used"] = res.states.sets
-            adata.uns["fulcrum"]["state_communities"] = res.states.communities
-            adata.uns["fulcrum"]["state_community_holds"] = res.states.holds
-            adata.uns["fulcrum"]["state_genes"] = res.gene_table(top_n=len(gnames))
-            adata.uns["fulcrum"]["expression_source"] = expr_source
-        if res.intrinsic is not None:
-            adata.uns["fulcrum"]["state_n_draws_used"] = res.intrinsic.n_draws_used
-            adata.uns["fulcrum"]["state_mc_se"] = res.intrinsic.mc_se
-            adata.uns["fulcrum"]["state_n_draws_capped"] = res.intrinsic.n_draws_capped
-            adata.uns["fulcrum"]["expression_source"] = res.intrinsic.expression_source
-            adata.uns["fulcrum"]["exposure_norm_applied"] = res.intrinsic.exposure_norm_applied
+        for name, values in res.to_obs_df().items():
+            adata.obs[name] = values.to_numpy()
+        adata.uns["fulcrum"] = res._summary_uns(expr_source)
     if test_intrinsic and X_expr is None and adata.X is not None and layer is None and exposure_norm == "auto" and "log1p" in adata.uns and not allow_non_count:
         res.intrinsic_skipped_non_count = True
         res.intrinsic_skipped_reason = "adata.uns['log1p'] is present with layer=None"

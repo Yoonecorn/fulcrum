@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fulcrum-sc"
-version = "0.23.0"
+version = "0.23.1"
 description = "Zero-tuning continuous manifold differential abundance and transcriptional state-shift testing for single-cell genomics"
 readme = "README.md"
 license = "MIT"
@@ -13,6 +13,21 @@ authors = [
     {name = "Alexander Tarashansky", email = "atarashansky@openevidence.com"}
 ]
 requires-python = ">=3.10"
+keywords = ["single-cell", "scRNA-seq", "differential abundance", "differential expression", "bioinformatics"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Cython",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.11",
@@ -21,6 +36,13 @@ dependencies = [
     "anndata>=0.10",
     "threadpoolctl>=3.1",
 ]
+
+[project.urls]
+Homepage = "https://github.com/openevidence/fulcrum"
+Repository = "https://github.com/openevidence/fulcrum"
+Documentation = "https://github.com/openevidence/fulcrum/blob/main/docs/DEPTH_AND_EXPRESSION.md"
+Changelog = "https://github.com/openevidence/fulcrum/blob/main/CHANGELOG.md"
+Issues = "https://github.com/openevidence/fulcrum/issues"
 
 [project.scripts]
 fulcrum = "fulcrum.cli:main"
@@ -31,3 +53,6 @@ dev = ["pytest>=7.4", "scikit-learn>=1.3"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.exclude-package-data]
+fulcrum = ["*.pyx", "*.c", "*.h"]
