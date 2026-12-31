@@ -589,3 +589,53 @@ def test_pbx_external_delegation_branch_disambiguates_and_validates(tmp_path, mo
     monkeypatch.setitem(sys.modules, "panbiota_pbx", make_stub_module(["CD3D", "MS4A1", "NKG7", "LYZ"], ["G1", "G1", "G3", "G4"]))
     with pytest.raises(_pbx.PbxError, match="Duplicate or empty gene/id"):
         fl.read_pbx(dummy, as_anndata=True)
+
+
+def test_pbx_multi_file_join_across_ensembl_versions(tmp_path):
+    """Files built on different Ensembl/GENCODE releases keep the genes whose gene/id differs in nothing but its version; files that agree on the ids are read as before."""
+    rng = np.random.default_rng(23)
+    X = sp.csr_matrix(rng.poisson(2.0, size=(40, 6)).astype(np.float32))
+    obs = {"donor": np.repeat(["D0", "D1"], 20)}
+    one, two = X[:20], X[20:]
+
+    def read(name, genes, join="inner"):
+        """genes: of each file, (names, ids)."""
+        paths = [write_synthetic_pbx(tmp_path / f"{name}_{i}.pbx", x, names, {k: v[:20] for k, v in obs.items()}, gene_ids=ids) for i, (x, (names, ids)) in enumerate(zip((one, two, one), genes))]
+        return fl.read_pbx(paths, join=join)
+
+    # no symbols at all, a repeated symbol (named after its id), a symbol that was changed between releases, one that was not, no version in one of the files, and a gene of one file only
+    ids1 = ["ENSG00000000001.14", "ENSG00000000002.3", "ENSG00000000003.7", "ENSG00000000004.1", "ENSMUSG00000000005", "ENSG00000000006.2"]
+    ids2 = ["ENSG00000000001.15", "ENSG00000000002.4", "ENSG00000000003.8", "ENSG00000000004.2", "ENSMUSG00000000005.9", "ENSG00000000007.2"]
+    names1 = ["", "Y_RNA", "OLD1", "CD3D", "Y_RNA", "ONLY1"]
+    names2 = ["", "Y_RNA", "NEW1", "CD3D", "Y_RNA", "ONLY2"]
+    perm = [4, 2, 5, 0, 3, 1]
+    paths = [
+        write_synthetic_pbx(tmp_path / "r1.pbx", one, names1, {k: v[:20] for k, v in obs.items()}, gene_ids=ids1),
+        write_synthetic_pbx(tmp_path / "r2.pbx", two[:, perm], [names2[j] for j in perm], {k: v[20:] for k, v in obs.items()}, gene_ids=[ids2[j] for j in perm]),
+    ]
+    a = fl.read_pbx(paths)
+    assert list(a.var_names) == ["ENSG00000000001", "Y_RNA_ENSG00000000002", "OLD1", "CD3D", "Y_RNA_ENSMUSG00000000005"]
+    np.testing.assert_array_equal(a.X.toarray(), X[:, :5].toarray())
+
+    # the ids agree: only names join, as ever, even where a symbol differs
+    a = read("same", [(["A", "B", "C", "D", "E", "F"], ids1), (["A", "B", "C", "D", "E", "G"], ids1)])
+    assert list(a.var_names) == ["A", "B", "C", "D", "E"]
+
+    # with three files the old name may be that of another gene in one of them: then the gene is called by its id
+    a = read("taken", [
+        (["A", "B", "C", "D", "E", "F"], ["ENSG00000000001.1", "g1", "g2", "g3", "g4", "g5"]),
+        (["Z", "B", "C", "D", "E", "A"], ["ENSG00000000001.2", "g1", "g2", "g3", "g4", "g6"]),
+        (["Y", "B", "C", "D", "E", "F"], ["ENSG00000000001.3", "g1", "g2", "g3", "g4", "g5"]),
+    ])
+    assert list(a.var_names) == ["ENSG00000000001", "B", "C", "D", "E"]
+    np.testing.assert_array_equal(a.X.toarray(), sp.vstack([one, two, one]).toarray()[:, :5])
+
+    # two versions of a gene in one file: which of them it is cannot be told
+    with pytest.raises(_pbx.PbxError, match="Several versions of the Ensembl gene ENSG00000000001"):
+        read("twice", [
+            (["A", "B", "C", "D", "E", "F"], ["ENSG00000000001.1", "ENSG00000000001.2", "g2", "g3", "g4", "g5"]),
+            (["Z", "Y", "C", "D", "E", "F"], ["ENSG00000000001.3", "g1", "g2", "g3", "g4", "g5"]),
+        ])
+    # but not refused if the files hold the same ones
+    ids = ["ENSG00000000001.1", "ENSG00000000001.2", "g2", "g3", "g4", "g5"]
+    assert read("both", [(["A", "B", "C", "D", "E", "F"], ids)] * 2).shape == (40, 6)

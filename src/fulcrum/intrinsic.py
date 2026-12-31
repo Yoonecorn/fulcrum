@@ -997,33 +997,47 @@ def _hc2_stat_from_U_impl(
         if has_any_blk:
             Q_full = np.hstack([Q0, U_mat]) if r0 > 0 else U_mat
             L_all = U_mat * inv_sq_caps[b_loc]
+            _om = om_n if np.any(om_n > 1e-12) else np.ones(len(om_n), dtype=np.float64)
             if q == 1:
-                ell_v = L_all[:, 0]
-                QL_b = G_loc @ (Q_full * ell_v[:, None])
-                s_g = G_loc @ (ell_v * ell_v)
-                q_g = np.sum(QL_b * QL_b, axis=1)
-                tr_bm = float(np.sum(np.maximum(s_g - q_g, 0.0)))
-                FQ = QL_b.T @ QL_b
-                tr2_bm = float(np.sum(s_g * (s_g - 2.0 * q_g)) + np.sum(FQ * FQ))
+                df_den_l = _satterthwaite_df_blocked(G_loc, Q_full, L_all[:, 0], _om, df_m)
             else:
-                tr_l2 = 0.0
-                tr_s2 = 0.0
-                tr_sq = 0.0
-                FQ = np.zeros((r0 + q, r0 + q), dtype=np.float64)
+                r_tot = r0 + q
+                C_om = (Q_full * _om[:, None]).T @ Q_full
+                F_AB = np.zeros((r_tot, r_tot), dtype=np.float64)
+                F_AA = np.zeros((r_tot, r_tot), dtype=np.float64)
+                F_BB = np.zeros((r_tot, r_tot), dtype=np.float64)
+                tr1_acc = 0.0
+                tr2_diag = 0.0
                 for g_i in range(G_loc.shape[0]):
                     if not np.any(inv_sq_caps[g_i] > 0.0):
                         continue
                     idx_g = b_loc == g_i
                     Lg = L_all[idx_g]
-                    Sg = Lg.T @ Lg
-                    QLg = Q_full[idx_g].T @ Lg
-                    tr_l2 += float(np.trace(Sg))
-                    tr_s2 += float(np.sum(Sg * Sg))
-                    tr_sq += float(np.sum(Sg * (QLg.T @ QLg)))
-                    FQ += QLg @ QLg.T
-                tr_bm = max(tr_l2 - float(np.trace(FQ)), 0.0)
-                tr2_bm = tr_s2 - 2.0 * tr_sq + float(np.sum(FQ * FQ))
-            df_den_l = float(np.clip((tr_bm * tr_bm) / max(tr2_bm, 1e-30), 1.0, df_m))
+                    Qg = Q_full[idx_g]
+                    Lg_om = Lg * _om[idx_g, None]
+                    Sg_om = Lg.T @ Lg_om
+                    Ag = Qg.T @ Lg_om
+                    Bg = Qg.T @ Lg
+                    CBg = C_om @ Bg
+                    tr1_acc += float(np.trace(Sg_om) - 2.0 * np.sum(Ag * Bg) + np.sum(CBg * Bg))
+                    tr2_diag += float(
+                        np.sum(Sg_om * Sg_om)
+                        - 4.0 * np.sum(Sg_om * (Ag.T @ Bg))
+                        + 2.0 * np.sum(Sg_om * (Bg.T @ CBg))
+                    )
+                    F_AB += Bg @ Ag.T
+                    F_AA += Ag @ Ag.T
+                    F_BB += Bg @ Bg.T
+                F_BBC = F_BB @ C_om
+                tr_bm = max(tr1_acc, 0.0)
+                tr2_bm = (
+                    tr2_diag
+                    + 2.0 * float(np.sum(F_AB * F_AB.T))
+                    + 2.0 * float(np.sum(F_AA * F_BB))
+                    - 4.0 * float(np.sum(F_AB * F_BBC.T))
+                    + float(np.sum(F_BBC * F_BBC.T))
+                )
+                df_den_l = float(np.clip((tr_bm * tr_bm) / max(tr2_bm, 1e-30), 1.0, df_m)) if tr_bm > 0.0 else 1.0
             hc2_ok_l = max_h_blk < (1.0 - 1e-4)
         else:
             df_den_l = 1.0
@@ -1157,15 +1171,48 @@ def _eval_leaf_null_batch(
                         inv_sq = np.sqrt(inv_1mh)  # (bc, n_blk)
                         ell_c = Uc * inv_sq[:, b_loc]  # (bc, n_pres)
                         W_ell = ell_c[:, None, :] * G_loc[None, :, :]  # (bc, n_blk, n_pres)
-                        s_g = np.sum(W_ell * W_ell, axis=2)  # (bc, n_blk)
-                        QL0 = W_ell @ Q0  # (bc, n_blk, r0)
-                        QLu = np.sum(W_ell * Uc[:, None, :], axis=2, keepdims=True)  # (bc, n_blk, 1)
-                        QL_c = np.concatenate([QL0, QLu], axis=2) if r0 > 0 else QLu  # (bc, n_blk, r0+1)
-                        q_g = np.sum(QL_c * QL_c, axis=2)
-                        tr_bm = np.sum(np.maximum(s_g - q_g, 0.0), axis=1)
-                        FQ = np.einsum("bgi,bgj->bij", QL_c, QL_c)
-                        tr2_bm = np.sum(s_g * (s_g - 2.0 * q_g), axis=1) + np.sum(FQ * FQ, axis=(1, 2))
-                        df_den_c = np.where(has_any, np.clip((tr_bm * tr_bm) / np.maximum(tr2_bm, 1e-30), 1.0, df_m), 1.0)
+                        _om = om_n if np.any(om_n > 1e-12) else np.ones(len(om_n), dtype=np.float64)
+                        W_om = W_ell * _om[None, None, :]
+                        sw_g = np.sum(W_om * ell_c[:, None, :], axis=2)  # (bc, n_blk)
+                        A0 = W_om @ Q0
+                        Au = np.sum(W_om * Uc[:, None, :], axis=2, keepdims=True)
+                        A_c = np.concatenate([A0, Au], axis=2) if r0 > 0 else Au
+                        B0 = W_ell @ Q0
+                        Bu = np.sum(W_ell * Uc[:, None, :], axis=2, keepdims=True)
+                        B_c = np.concatenate([B0, Bu], axis=2) if r0 > 0 else Bu
+                        Cuu = (Uc * Uc) @ _om
+                        if r0 > 0:
+                            Q0_om = Q0 * _om[:, None]
+                            C00 = Q0_om.T @ Q0
+                            C0u = Uc @ Q0_om
+                            C_c = np.empty((c1 - c0, r0 + 1, r0 + 1), dtype=np.float64)
+                            C_c[:, :r0, :r0] = C00[None, :, :]
+                            C_c[:, :r0, r0] = C0u
+                            C_c[:, r0, :r0] = C0u
+                            C_c[:, r0, r0] = Cuu
+                        else:
+                            C_c = Cuu[:, None, None]
+                        BC_c = np.matmul(B_c, C_c)
+                        ab_c = np.sum(A_c * B_c, axis=2)
+                        bcb_c = np.sum(BC_c * B_c, axis=2)
+                        tr1_raw = np.sum(sw_g - 2.0 * ab_c + bcb_c, axis=1)
+                        Bt_c = np.swapaxes(B_c, 1, 2)
+                        BtA = np.matmul(Bt_c, A_c)
+                        AtA = np.matmul(np.swapaxes(A_c, 1, 2), A_c)
+                        BtB = np.matmul(Bt_c, B_c)
+                        BtBC = np.matmul(BtB, C_c)
+                        tr2_c = (
+                            np.sum(sw_g * (sw_g - 4.0 * ab_c + 2.0 * bcb_c), axis=1)
+                            + 2.0 * np.sum(BtA * np.swapaxes(BtA, 1, 2), axis=(1, 2))
+                            + 2.0 * np.sum(AtA * BtB, axis=(1, 2))
+                            - 4.0 * np.sum(BtA * np.swapaxes(BtBC, 1, 2), axis=(1, 2))
+                            + np.sum(BtBC * np.swapaxes(BtBC, 1, 2), axis=(1, 2))
+                        )
+                        df_den_c = np.where(
+                            has_any & (tr1_raw > 0.0),
+                            np.clip((tr1_raw * tr1_raw) / np.maximum(tr2_c, 1e-30), 1.0, df_m),
+                            1.0,
+                        )
                         out_v[c0:c1] = -f_dist.logsf(np.maximum(F_c, 0.0), d1_m, df_den_c * p_eff_m)
                     else:
                         out_v[c0:c1] = -f_dist.logsf(np.maximum(F_c, 0.0), d1_m, ctx["df_den_obs"] * p_eff_m)
@@ -1582,7 +1629,7 @@ def test_intrinsic_state_shift(
         ss_tot = max(float(np.trace(G_sub)), 1e-12)
         ss_tot_g = np.sum(R_tilde * R_tilde, axis=0)
         act_g_om = np.flatnonzero(ss_tot_g > 1e-12)
-        if (not has_blocks) and len(act_g_om) > 0 and (n_pres - r0) >= 2:
+        if len(act_g_om) > 0 and (n_pres - r0) >= 2:
             om_n = _contrast_blind_donor_variance(R_tilde, h0_d, ss_tot_g, float(n_pres - r0), act_g_om)
             if not np.any(om_n > 1e-12):
                 om_n = np.ones(n_pres, dtype=np.float64)

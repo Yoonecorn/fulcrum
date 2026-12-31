@@ -13,6 +13,7 @@ from collections.abc import Sequence
 import json
 import math
 import os
+import re
 import struct
 import urllib.request
 import warnings
@@ -583,6 +584,47 @@ def _source_label(source: Any, idx: int, adata) -> str:
     return Path(s).stem or f"pbx_{idx}"
 
 
+_ENSEMBL = re.compile(r"(ENS[A-Z]*[GT]\d+)(?:\.\d+)?")
+
+
+def _join_ensembl_versions(names: list[list[str]], ids: list[list[str]]) -> list[list[str]]:
+    """Give one name to every gene that has an Ensembl ``gene/id`` in all files, but not the same version of it, and that its name does not join already.
+
+    Such a gene is called as in the first file, without the version if the name holds one; or by its id without the version if another gene has that name in one of the files. Nothing else
+    changes, and nothing at all if the files agree on the ids. Raises ``PbxError`` if a file holds several versions of such a gene.
+    """
+    exact, joined = set(ids[0]).intersection(*ids[1:]), set(names[0]).intersection(*names[1:])
+    at: list[dict[str, list[int]]] = []
+    for file_ids in ids:
+        columns: dict[str, list[int]] = {}
+        for j, gid in enumerate(file_ids):
+            m = _ENSEMBL.fullmatch(gid)
+            if m:
+                columns.setdefault(m[1], []).append(j)
+        at.append(columns)
+    names, taken = [list(nl) for nl in names], [set(nl) for nl in names]
+    for gene in at[0]:
+        if not all(gene in columns for columns in at[1:]):
+            continue
+        columns = [c[gene] for c in at]
+        if any(ids[0][j] in exact for j in columns[0]) or any(nl[j] in joined for nl, js in zip(names, columns) for j in js):
+            continue
+        if any(len(js) > 1 for js in columns):
+            versions = sorted({fi[j] for fi, js in zip(ids, columns) for j in js})
+            raise PbxError(f"Several versions of the Ensembl gene {gene} in one .pbx file, so it cannot be matched across files: {versions[:5]}")
+        gid, first = ids[0][columns[0][0]], names[0][columns[0][0]]
+        for name in (first[: -len(gid)] + gene if first.endswith(gid) else first, gene):
+            if not any(name in t and nl[js[0]] != name for t, nl, js in zip(taken, names, columns)):
+                break
+        else:
+            raise PbxError(f"The Ensembl gene {gene} cannot be matched across .pbx files: another gene is called {gene}")
+        for t, nl, js in zip(taken, names, columns):
+            t.discard(nl[js[0]])
+            t.add(name)
+            nl[js[0]] = name
+    return names
+
+
 def _align_csr_columns(X: sparse.csr_matrix, src_names: list[str], target_names: list[str]) -> sparse.csr_matrix:
     """Remap CSR columns from ``src_names`` onto ``target_names`` (zero-filling absent targets)."""
     if src_names == target_names:
@@ -648,7 +690,8 @@ def read_pbx(
 
     When given a sequence of ``.pbx`` paths/URLs, aligns genes by ``gene/name``
     (``join='inner'`` intersection with automatic union fallback if disjoint, or
-    ``join='outer'``), concatenates ``counts`` CSR, ``latent``/``X_xy``/``spatial``,
+    ``join='outer'``; with ``'inner'``, genes whose Ensembl ``gene/id`` differs between
+    files in nothing but its version are matched by the id without it), concatenates ``counts`` CSR, ``latent``/``X_xy``/``spatial``,
     and all ``cell/*`` covariates into ``obs``, and adds ``pbx_source`` if absent.
     """
     import anndata as ad
@@ -664,6 +707,9 @@ def read_pbx(
             parts = [_read_single_pbx(s, load_counts=load_counts, force_gene_fallback=force_gene_fallback) for s in sources]
             name_lists = [list(p.var_names.astype(str)) for p in parts]
             if join == "inner":
+                name_lists = _join_ensembl_versions(name_lists, [
+                    list(p.var["gene_id"].astype(str)) if "gene_id" in p.var.columns else nl for p, nl in zip(parts, name_lists)
+                ])
                 common = set(name_lists[0])
                 for nl in name_lists[1:]:
                     common &= set(nl)

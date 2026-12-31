@@ -17,6 +17,7 @@ import math
 
 import numpy as np
 import scipy.sparse as sp
+from scipy.sparse.csgraph import connected_components
 from scipy.special import ndtri
 
 from ._packed import CompactCSR, ThinnedView, _ChunkBuilder, _delta_dtype, pack_csr_arrays
@@ -250,6 +251,22 @@ def _wmed_1d(vals: np.ndarray, w: np.ndarray) -> float:
     return 0.5 * (float(v[min(i_lo, len(v) - 1)]) + float(v[min(i_hi, len(v) - 1)]))
 
 
+def _two_way(n: np.ndarray, y_donor: np.ndarray, y_kind: np.ndarray) -> np.ndarray:
+    """a of y = a[donor] + b[kind] by least squares, of all solutions the one with the shortest a. n: (donors, kinds) cells, no kind without any; y_donor, y_kind: sums of y. Whichever of a and b has
+    fewer unknowns is solved for. Donors that share no kind, not even by way of others, cannot be compared: every such part of the donors has mean 0, and a donor without cells is 0."""
+    D, M = n.shape
+    if D <= M:
+        share = n / n.sum(axis=0)
+        return np.linalg.lstsq(np.diag(n.sum(axis=1)) - share @ n.T, y_donor - share @ y_kind, rcond=1e-10)[0]
+    a, here = np.zeros(D, dtype=np.float64), n.sum(axis=1) > 0
+    n, y_donor, size = n[here], y_donor[here], n[here].sum(axis=1)
+    share = n / size[:, None]
+    own = y_donor / size - share @ np.linalg.lstsq(np.diag(n.sum(axis=0)) - n.T @ share, y_kind - share.T @ y_donor, rcond=1e-10)[0]
+    part = connected_components(sp.csr_matrix(n.T @ n), directed=False)[1][n.argmax(axis=1)]
+    a[here] = own - (np.bincount(part, own) / np.bincount(part))[part]
+    return a
+
+
 def donor_effect(y: np.ndarray, donor: np.ndarray, kind: np.ndarray, D: int, M: int) -> np.ndarray:
     """a of y = a[donor] + b[kind] over the cells, mean 0. Restricts to non-empty populations so unused/empty slots never affect the estimate; uses median-initialized Cauchy IRLS across active populations when M_act >= 3."""
     code = donor.astype(np.int64) * M + kind
@@ -259,9 +276,8 @@ def donor_effect(y: np.ndarray, donor: np.ndarray, kind: np.ndarray, D: int, M: 
         return np.zeros(D, dtype=np.float64)
     n = n_full[:, pop_ok]
     M_act = int(n.shape[1])
-    y_kind = np.bincount(kind, y, M)[pop_ok]
-    share = n / np.maximum(n.sum(axis=0), 1.0)
-    a = np.linalg.lstsq(np.diag(n.sum(axis=1)) - share @ n.T, np.bincount(donor, y, D) - share @ y_kind, rcond=1e-10)[0]
+    y_kind, y_donor = np.bincount(kind, y, M)[pop_ok], np.bincount(donor, y, D)
+    a = _two_way(n, y_donor, y_kind)
     a = a - a.mean()
     if M_act >= 3:
         ym = (np.bincount(code, weights=y, minlength=D * M).reshape(D, M)[:, pop_ok]) / np.maximum(n, 1.0)

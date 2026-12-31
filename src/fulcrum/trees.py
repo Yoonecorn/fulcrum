@@ -330,6 +330,7 @@ class Tree:
     heat: tuple                  # eigenvalues and eigenvectors of the Laplacian of the overlaps, and the time for which heat flows
     least: float                 # memberships below this are none
     label: np.ndarray | None = None                  # (leaves,) the annotated type all of whose cells it holds, if types are given
+    _heat_deg: np.ndarray | None = None              # (leaves,) sqrt(row_sums(G_man)) matching heat eigenvectors
 
     def __len__(self) -> int:
         return len(self.share)
@@ -565,7 +566,7 @@ def share_out(X: np.ndarray, w: np.ndarray, leaf: np.ndarray, donor: np.ndarray,
     M, D, K, order = int(leaf.max()) + 1, len(n), X.shape[1], np.argsort(leaf, kind="stable")
     count = np.bincount(leaf, minlength=M)
     end, Y, q = np.cumsum(count), X[order if seen is None else seen[order]], w[order].astype(np.float32) if seen is None else np.full(len(seen), 1.0 / len(seen), dtype=np.float32)
-    share, centre, spread, dims = np.empty(M), np.empty((M, K)), np.empty(M), np.empty(M)
+    share, centre, spread, dims, sp_man = np.empty(M), np.empty((M, K)), np.empty(M), np.empty(M), np.empty(M)
     for j, (a, b) in enumerate(zip((end - count).tolist(), end.tolist())):
         y, p = Y[a:b], q[a:b]
         share[j] = m = float(p.sum(dtype=np.float64))
@@ -573,9 +574,12 @@ def share_out(X: np.ndarray, w: np.ndarray, leaf: np.ndarray, donor: np.ndarray,
         y -= c.astype(np.float32)
         S = products(y * p[:, None], y) / m
         one, two = float(np.trace(S)), float(np.square(S).sum())
-        spread[j], dims[j] = max(one / max(K, 1), 1e-12), min(max(one * one / two, 1.0), K) if one > 1e-30 and two > 1e-30 else 1.0
+        dj = min(max(one * one / two, 1.0), K) if one > 1e-30 and two > 1e-30 else 1.0
+        spread[j], dims[j], sp_man[j] = max(one / max(K, 1), 1e-12), dj, max(one / max(dj, 1.0), 1e-12)
+    df_sp = np.maximum((count - 1.0) * dims, 1.0)
     if M >= 3:
-        spread = smyth_eb_shrink(spread, np.maximum((count - 1.0) * dims, 1.0))[0]
+        spread = smyth_eb_shrink(spread, df_sp)[0]
+        sp_man = smyth_eb_shrink(sp_man, df_sp)[0]
     type_of = None if label is None else np.empty(M, dtype=label.dtype)
     if label is not None:
         type_of[leaf] = label if seen is None else label[seen]
@@ -588,6 +592,14 @@ def share_out(X: np.ndarray, w: np.ndarray, leaf: np.ndarray, donor: np.ndarray,
     if M > 1:
         C, C2, G, G_tri_acc, between, w = np.zeros((D, M), dtype=np.float64), np.zeros((D, M), dtype=np.float64), np.zeros((M, M), dtype=np.float64), None, np.zeros((M, M), dtype=np.float64), w.astype(np.float32)
         C_flat, C2_flat, centre32 = C.ravel(), C2.ravel(), centre.astype(np.float32)
+        need_man = K > 1 and float(np.min(dims)) < K - 1e-9
+        if need_man:
+            d_eff = float(np.median(dims))
+            unit_man = max(float(np.median(sp_man)), 1e-12)
+            sp_man = np.maximum(sp_man, 1e-6 * unit_man)
+            prior_man = np.log(np.maximum(share, 1e-30)) - 0.5 * d_eff * np.log(sp_man / unit_man) - np.square(centre).sum(axis=1) * 0.5 / sp_man
+            man_tree = Tree(leaf, centre, sp_man, prior_man, share, tree.counts, tree.squares, tree.overlap, tree.merges, tree.mass, tree.reference, tree.heat, tree.least, type_of)
+            G_man, G_man_tri = np.zeros((M, M), dtype=np.float64), None
         for s in range(0, len(X), 2 * TOGETHER):
             x = X[s:s + 2 * TOGETHER]
             n_x = len(x)
@@ -614,6 +626,16 @@ def share_out(X: np.ndarray, w: np.ndarray, leaf: np.ndarray, donor: np.ndarray,
                 C_flat += np.bincount(at, p, D * M)
                 C2_flat += np.bincount(at, p * p, D * M)
                 G += (sp.csr_matrix((p, l, begin), shape=(n_x, M)).T @ sp.csr_matrix((p * w_s[cell], l, begin), shape=(n_x, M))).toarray()
+            if need_man:
+                P_m, sp_m = man_tree._memberships_block(x, need_after=False, label=None if label is None else label[s:s + n_x])
+                if P_m is not None:
+                    P_m *= np.sqrt(w_s)[:, None]
+                    gt_m = _blas.ssyrk(1.0, P_m, trans=1, lower=0)
+                    G_man_tri = gt_m.astype(np.float64) if G_man_tri is None else (G_man_tri + gt_m)
+                else:
+                    c_m, l_m, p_m, *_ = sp_m
+                    beg_m = np.concatenate([[0], np.cumsum(np.bincount(c_m, minlength=n_x))])
+                    G_man += (sp.csr_matrix((p_m, l_m, beg_m), shape=(n_x, M)).T @ sp.csr_matrix((p_m * w_s[c_m], l_m, beg_m), shape=(n_x, M))).toarray()
             near = np.square(x - centre32[first]).sum(axis=1)
             far = np.square(x - centre32[after]).sum(axis=1)
             odds = np.minimum(near / np.maximum(far, 1e-30), 1.0) ** (0.5 * dims[first])
@@ -622,10 +644,18 @@ def share_out(X: np.ndarray, w: np.ndarray, leaf: np.ndarray, donor: np.ndarray,
             iu = np.triu_indices(M, 1)
             G_tri_acc[iu[1], iu[0]] = G_tri_acc[iu]
             G += G_tri_acc
+        if need_man:
+            if G_man_tri is not None:
+                iu_m = np.triu_indices(M, 1)
+                G_man_tri[iu_m[1], iu_m[0]] = G_man_tri[iu_m]
+                G_man += G_man_tri
+        else:
+            G_man = G
         tree.counts, tree.squares, tree.overlap = C, C2, G
         tree.mass = (tree.counts / n[:, None]).mean(axis=0)
         np.fill_diagonal(between, np.bincount(leaf, w, M) - between.sum(axis=1))
         tree.merges = overlap_tree(between, centre, spread, tree.label)
-        tree.reference, *heat = compute_heat_trace_weights(G, tree.mass, depth, C_leaf=tree.counts, donor_counts=n, walkers=2)
+        tree._heat_deg = np.sqrt(np.maximum(G_man.sum(axis=1), 1e-30))
+        tree.reference, *heat = compute_heat_trace_weights(G_man, tree.mass, depth, C_leaf=tree.counts, donor_counts=n, walkers=2)
         tree.heat = tuple(heat)
     return tree

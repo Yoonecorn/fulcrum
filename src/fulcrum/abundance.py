@@ -574,7 +574,8 @@ class Abundance(Forest):
                 node.append(me)
                 a.append(s + i)
                 b.append(s + j)
-        node, a, b = np.array(node), np.array(a), np.array(b)
+        node, a, b = (np.array(v, dtype=np.int64) for v in (node, a, b))
+        self.siblings = a, b, np.zeros(len(a))                       # the two parts of every node, and how far they go along; see learn_siblings
         self.up = [(node[k], a[k], b[k]) for k in (np.flatnonzero(height[node] == l) for l in range(1, height.max() + 1))]
         self.parent, self.height = np.where(parent < 0, V + np.repeat(np.arange(T), 2 * self.M - 2), parent), height
         depth = np.zeros(V + T, dtype=np.int64)
@@ -619,6 +620,8 @@ class Abundance(Forest):
         off = lambda a: a - (a @ self.N.transpose(0, 2, 1)) @ self.N
         self.z, self.c = off(z[:, None])[:, 0], (c := off(root[:, None] * self.x.T))
         self.info = c @ c.transpose(0, 2, 1)
+        size, turn = np.linalg.eigh(self.info)
+        self.root = (turn * np.sqrt(np.maximum(size, 0))[:, None]) @ turn.transpose(0, 2, 1)
         self.known, self.turn = np.maximum(np.trace(self.info, axis1=1, axis2=2) / q, 1e-12), np.linalg.inv(self.info + 1e-12 * np.eye(q))
         # how far a donor has a hold on what is fitted, and how much of the contrast rests on it. What is fitted away from a donor is made up for by (1 + h) times what is left, squared, and by
         # h^2 times what is left of others: (1 + h) (1 - h) + h^2 = 1
@@ -880,15 +883,50 @@ class Abundance(Forest):
         b -= zero
         return b, (b * (self.info.astype(f) @ b)).sum(axis=1) / v, v, nu, zero
 
-    def evidence(self, t2: np.ndarray, v: np.ndarray, nu: np.ndarray, size: float) -> np.ndarray:
-        """Log likelihood ratio of a change against none, nodes x draws (Student, changes normal with variance size)."""
-        f = v.dtype.type
-        shrunk = v / (v + self.known[:, None].astype(f) * f(size))
-        return f(0.5) * (f(self.q) * np.log(shrunk) + (nu + f(self.q)) * np.log((nu + t2) / (nu + t2 * shrunk)))
+    def learn_siblings(self, b: np.ndarray, v: np.ndarray) -> None:
+        """How far the effects of the two parts of a node go along (rho, 0 or more) if nothing changed, read from draws b, v, which know nothing of the contrast: what donors differ in moves both parts of
+        a lineage. artanh(rho) is shrunk by its variance, one over the degrees of freedom less two whatever rho is (Fisher 1921): to nothing if these are two. Pairs that do not go along are left out."""
+        i, j, _ = self.siblings
+        t = (self.root @ b) / np.sqrt(v)[:, None]
+        r = (t[i] * t[j]).sum(axis=(1, 2)) / np.sqrt(np.maximum(np.square(t[i]).sum(axis=(1, 2)) * np.square(t[j]).sum(axis=(1, 2)), 1e-30))
+        z = np.arctanh(np.clip(r, 0.0, 1.0 - 1e-3))
+        size = z * z * max(self.df - 2.0, 0.0)
+        r = np.tanh(z * (size / (size + 1.0)))
+        self.siblings = i[r > 0], j[r > 0], r[r > 0]
 
-    def unchanged(self, t2: np.ndarray, v: np.ndarray, nu: np.ndarray, trusts: list, logs: bool) -> np.ndarray:
+    def along(self, b: np.ndarray, v: np.ndarray) -> np.ndarray:
+        """The products of the effects of siblings, each in units of its standard deviation (pairs x draws)."""
+        i, j, _ = self.siblings
+        root = self.root.astype(v.dtype)
+        return ((root[i] @ b[i]) * (root[j] @ b[j])).sum(axis=1) / (np.sqrt(v[i]) * np.sqrt(v[j]))
+
+    def evidence(self, t2: np.ndarray, v: np.ndarray, nu: np.ndarray, size: float, along: np.ndarray | None = None, p: np.ndarray | None = None) -> np.ndarray:
+        """Log likelihood ratio of a change against none, nodes x draws (Student, changes normal with variance size).
+        With along: of a node beside its sibling, that has changed with probability p or has not. The effects of both are Student with correlation rho. As one Student law of both they would have one
+        variance in common even with rho = 0, but each has its own, so only what rho adds is taken from it: joint(x, y), of shares x and y of the variance that are not change, is 0 if rho is."""
+        f = v.dtype.type
+        shrunk = np.maximum(v / (v + self.known[:, None].astype(f) * f(size)), np.finfo(v.dtype).tiny)
+        alone = f(0.5) * (f(self.q) * np.log(shrunk) + (nu + f(self.q)) * np.log((nu + t2) / (nu + t2 * shrunk)))
+        i, j, rho = self.siblings
+        if along is None or not len(rho):
+            return alone
+        rho, half, power = rho[:, None].astype(f), f(-0.5 * self.q), f(-0.5) * nu - f(self.q)
+        plus = lambda a, b: np.maximum(a, b) + np.log1p(np.exp(-np.abs(a - b)))
+        x, y, a, b, alone_i, alone_j, twice = shrunk[i], shrunk[j], t2[i], t2[j], alone[i], alone[j], 2 * along
+
+        def joint(xy, both):
+            xy = xy * rho
+            free = 1 - xy * rho
+            return half * np.log(free) + power * np.log1p(xy * (rho * both - twice) / (free * (nu + both)))          # never less than log(1/2)
+        none, first, second, two = joint(f(1), a + b), joint(x, x * a + b), joint(y, a + y * b), joint(x * y, x * a + y * b)
+        yes, no, out = np.log(p).astype(f), np.log1p(-p).astype(f), alone.copy()
+        out[i] = alone_i + plus(no[j] + first, yes[j] + alone_j + two) - plus(no[j] + none, yes[j] + alone_j + second)
+        out[j] = alone_j + plus(no[i] + second, yes[i] + alone_i + two) - plus(no[i] + none, yes[i] + alone_i + first)
+        return out
+
+    def unchanged(self, t2: np.ndarray, v: np.ndarray, nu: np.ndarray, trusts: list, logs: bool, along: np.ndarray | None = None) -> np.ndarray:
         """The probability that nothing changed in a leaf, averaged over the sizes that changes may have."""
-        got = [self.posterior(self.evidence(t2, v, nu, size), self.lone, trust, logs=logs)[:2] for size, trust in zip(SIZES, trusts)]
+        got = [self.posterior(self.evidence(t2, v, nu, size, along, self.lone), self.lone, trust, logs=logs)[:2] for size, trust in zip(SIZES, trusts)]
         R = np.stack([r.mean(axis=0) for _, r in got]).astype(np.float64)
         return sum(a * u for a, (u, _) in zip(np.exp(R - logsumexp(R, axis=0)).astype(v.dtype), got))
 
@@ -911,17 +949,18 @@ class Abundance(Forest):
         pilot = [p.read(self.unit) for p in pieces[:-(-PILOT // most)]]
 
         def lowest(found):
-            _, t2, v, nu, _ = found
-            odds = log_odds(self.unchanged(t2, v, nu, trusts, logs=False))
+            b, t2, v, nu, _ = found
+            odds = log_odds(self.unchanged(t2, v, nu, trusts, logs=False, along=self.along(b, v)))
             return sum(odds[watched[:, t]] for t in range(self.T)).min(axis=0) / self.T
         # Run the tiny 256-draw pilot calibration deterministically on CPU so learned likeness/trusts (and thus da_score/da_lfc) match CPU bit-for-bit; all remaining wild draws run on GPU!
         read = lambda draw: self.effects(draw, torch_dev=None)
         self.alike = self.likeness(pilot, torch_dev=None)
         with worker_pool(threads) as pool:
             found = [read(pilot[0]), *pool.map(read, pilot[1:])]
-            _, t2, v, nu, _ = (np.concatenate(p, axis=-1) for p in zip(*found))
-            trusts = [np.ones(self.V + self.T) for _ in SIZES]
-            list(pool.map(lambda k: self.posterior(self.evidence(t2, v, nu, SIZES[k]), self.lone, trusts[k], learn=True, logs=False), range(len(SIZES))))
+            b, t2, v, nu, _ = (np.concatenate(p, axis=-1) for p in zip(*found))
+            self.learn_siblings(b, v)
+            trusts, along = [np.ones(self.V + self.T) for _ in SIZES], self.along(b, v)
+            list(pool.map(lambda k: self.posterior(self.evidence(t2, v, nu, SIZES[k], along, self.lone), self.lone, trusts[k], learn=True, logs=False), range(len(SIZES))))
             low = list(pool.map(lowest, found))
             b, _, v, nu, mode = self.study
             v = v + self.lean
@@ -930,7 +969,7 @@ class Abundance(Forest):
             def there(k):
                 d = (b + mode) - self.places[k:k + AT_ONCE // 4].T
                 t2 = (d * (self.info @ d)).sum(axis=1) / v
-                return self.unchanged(t2, np.broadcast_to(v, t2.shape), np.broadcast_to(nu, t2.shape[1:]), trusts, logs=True).sum(axis=1) / len(self.places)
+                return self.unchanged(t2, np.broadcast_to(v, t2.shape), np.broadcast_to(nu, t2.shape[1:]), trusts, logs=True, along=self.along(d, v)).sum(axis=1) / len(self.places)
             self.trust, self.leaf_odds = trusts[0], log_odds(sum(pool.map(there, range(0, len(self.places), AT_ONCE // 4))))
             statistic = self.leaf_odds[at].mean(axis=1)
             # Prepare non-mutating float32 views for rank-only draws (preserving float64 study attributes cleanly!)
@@ -978,17 +1017,19 @@ class Abundance(Forest):
         b -= zero
         t2 = (b * (self.info @ b)).sum(axis=1) / v
         kept = self.known[:, None] / (v + self.known[:, None])       # of an effect, if changes are of the size of one e-fold
-        effect, lbf, E, R = kept * (b[:, 0] if self.q == 1 else np.sqrt(np.square(b).sum(axis=1))), self.evidence(t2, v, nu, 1.0), [], []
+        effect, along, E, R = kept * (b[:, 0] if self.q == 1 else np.sqrt(np.square(b).sum(axis=1))), self.along(b, v), [], []
         for k in range(int(math.log2(self.M.max())) + 1):
-            _, r, e = self.posterior(lbf, np.full((self.V, 1), min(2.0 ** -k, 1 - 1e-9)), self.trust, effect=effect)
+            p = np.full((self.V, 1), min(2.0 ** -k, 1 - 1e-9))
+            _, r, e = self.posterior(self.evidence(t2, v, nu, 1.0, along, p), p, self.trust, effect=effect)
             E.append(e[:, 0])
             R.append(np.where(k <= np.log2(self.M), r[:, 0], -np.inf))
         weight = np.exp(np.array(R) - logsumexp(R, axis=0))
         effect, at = (np.array(E) * weight[:, self.tree]).sum(axis=0), self.leaves
         size = np.abs(effect)
         for t, tree in enumerate(self.trees):
-            s, (lam, U, _), deg = slice(self.first[t], self.first[t + 1]), tree.heat, np.sqrt(np.maximum(tree.overlap.sum(axis=1), 1e-30))
-            size[s] = np.maximum(((size[s] * deg) @ U / (1 + lam)) @ U.T / deg, 0)
+            s, (lam, U, _), deg = slice(self.first[t], self.first[t + 1]), tree.heat, (tree._heat_deg if tree._heat_deg is not None else np.sqrt(np.maximum(tree.overlap.sum(axis=1), 1e-30)))
+            even = np.maximum(((size[s] * deg) @ U / (1 + lam)) @ U.T / deg, 0)
+            size[s] = np.where((U * U).sum(axis=1) > 0, even, size[s])               # a leaf without overlaps, even with itself, is in no eigenvector and has no neighbours: it stays as it is
         scale, error = (self.per_unit if self.q == 1 else 1.0), np.sqrt(v[at, 0] / self.known[at])
         signed = self.q == 1
         return signed * effect * scale, size * abs(scale), signed * b[at, 0, 0] * scale, signed * error * abs(scale), zero[:, 0] * scale

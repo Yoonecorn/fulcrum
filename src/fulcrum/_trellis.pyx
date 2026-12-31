@@ -347,15 +347,19 @@ def accumulate(const int64_t[::1] starts, const int64_t[::1] ends,
                Py_ssize_t columns, Real[:, ::1] C,
                double[::1] total_g, double[::1] cross, double[::1] square,
                int64_t[::1] extra_row, int64_t[::1] extra_col, double[::1] extra_val,
-               bint packed, bint moving):
-    """Stream rows directly into leaf donor-by-gene table C and gene moments without temporary CSR/COO buffers."""
+               bint packed, bint moving,
+               const double[::1] weight=None, double[:, ::1] within=None, double coarse=1., double fine=1.):
+    """Stream rows directly into leaf donor-by-gene table C and gene moments without temporary CSR/COO buffers.
+
+    within, (columns, 2): sums of weight * count^2, every term split at the grids coarse and fine, so that they are exact in any order (States.weights)."""
     cdef Py_ssize_t n_rows = starts.shape[0], n_donors = C.shape[0], width = first.shape[1]
     cdef Py_ssize_t cap = extra_row.shape[0], code_len = code.shape[0], raw_len
     cdef Py_ssize_t esc_len = 0, t, i, j, d, pos = 0, loc = 0, extra = 0
     cdef uint8_t symbol
-    cdef double p = 1., u, dep, yd
+    cdef double p = 1., u, dep, yd, w = 0., term, high
     cdef Count x, y
     cdef uint64_t cell = 0
+    cdef bint weighted = within is not None
     cdef bint few = short_gap.shape[0] > 0
 
     if (
@@ -369,6 +373,8 @@ def accumulate(const int64_t[::1] starts, const int64_t[::1] ends,
         or square.shape[0] < columns
     ):
         raise ValueError("Invalid buffer dimensions for accumulate()")
+    if weighted and (weight is None or weight.shape[0] < n_rows or within.shape[0] < columns or within.shape[1] < 2):
+        raise ValueError("Invalid weight buffer dimensions for accumulate()")
     if packed:
         if escape.shape[0] < n_rows or gap.shape[0] < 256 or number.shape[0] < 256:
             raise ValueError("Invalid packed buffer dimensions for accumulate()")
@@ -403,6 +409,8 @@ def accumulate(const int64_t[::1] starts, const int64_t[::1] ends,
             j = -1
             d = donors[i]
             dep = depths[i]
+            if weighted:
+                w = weight[i]
             if packed:
                 pos = escape[i]
             if moving:
@@ -447,6 +455,11 @@ def accumulate(const int64_t[::1] starts, const int64_t[::1] ends,
                     total_g[j] += yd
                     cross[j] += dep * yd
                     square[j] += yd * yd
+                    if weighted:
+                        term = w * (yd * yd)
+                        high = (term + coarse) - coarse
+                        within[j, 0] += high
+                        within[j, 1] += ((term - high) + fine) - fine
     return extra
 
 
@@ -528,13 +541,15 @@ def collect_extra(const int64_t[::1] starts, const int64_t[::1] ends,
 
 def accumulate_tail(const int64_t[::1] row_idx, const int64_t[::1] col_idx, const double[::1] vals,
                     const int64_t[::1] donors, const double[::1] depths,
-                    Real[:, ::1] C, double[::1] total_g, double[::1] cross, double[::1] square):
+                    Real[:, ::1] C, double[::1] total_g, double[::1] cross, double[::1] square,
+                    const double[::1] weight=None, double[:, ::1] within=None, double coarse=1., double fine=1.):
     """Accumulate thinned large-count (> MANY) entries into C and gene moments."""
     cdef Py_ssize_t n_k = row_idx.shape[0], n_donors = C.shape[0]
     cdef Py_ssize_t n_rd = donors.shape[0] if donors.shape[0] < depths.shape[0] else depths.shape[0]
     cdef Py_ssize_t n_cols = C.shape[1]
     cdef Py_ssize_t k, i, d, j
-    cdef double yd
+    cdef double yd, term, high
+    cdef bint weighted = within is not None
 
     if total_g.shape[0] < n_cols:
         n_cols = total_g.shape[0]
@@ -544,6 +559,13 @@ def accumulate_tail(const int64_t[::1] row_idx, const int64_t[::1] col_idx, cons
         n_cols = square.shape[0]
     if col_idx.shape[0] != n_k or vals.shape[0] != n_k:
         raise ValueError("Mismatched tail array lengths in accumulate_tail()")
+    if weighted:
+        if weight is None or within.shape[1] < 2:
+            raise ValueError("Invalid weight buffer dimensions for accumulate_tail()")
+        if weight.shape[0] < n_rd:
+            n_rd = weight.shape[0]
+        if within.shape[0] < n_cols:
+            n_cols = within.shape[0]
     for k in range(n_k):
         i = row_idx[k]
         if i < 0 or i >= n_rd:
@@ -566,6 +588,11 @@ def accumulate_tail(const int64_t[::1] row_idx, const int64_t[::1] col_idx, cons
                 total_g[j] += yd
                 cross[j] += depths[i] * yd
                 square[j] += yd * yd
+                if weighted:
+                    term = weight[i] * (yd * yd)
+                    high = (term + coarse) - coarse
+                    within[j, 0] += high
+                    within[j, 1] += ((term - high) + fine) - fine
 
 
 from libc.math cimport exp as c_exp, log as c_log, sqrt as c_sqrt, fabs as c_fabs, INFINITY as C_INF, isfinite as c_isfinite

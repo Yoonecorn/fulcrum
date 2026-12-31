@@ -746,3 +746,35 @@ def test_multidof_alike_partially_nested_within_blocks():
         out_q1 = alike(size, arm_b, X0_blk_1)
         np.testing.assert_allclose(out_q2, out_q1, rtol=1e-12, atol=1e-10)
         np.testing.assert_allclose(out_q2[arm_c > 0], size[arm_c > 0], rtol=1e-12, atol=1e-10)
+
+
+@pytest.mark.parametrize("parts", [1, 2, 3])
+@pytest.mark.parametrize("D, M, empty", [(12, 2, 0), (40, 6, 0), (40, 6, 7), (300, 8, 11), (5, 9, 0), (6, 6, 1)])
+def test_effects_of_donors_are_the_same_whichever_unknowns_are_solved_for(D, M, empty, parts):
+    """Against the donors x donors equations: more donors than populations or not, donors without cells, and parts of the donors that share no population."""
+    if parts > min(M, D - empty):
+        pytest.skip("fewer populations than parts")
+    rng = np.random.default_rng(1000 * D + 10 * M + parts)
+    with_cells = np.sort(rng.permutation(D)[empty:])
+    n, of_kind = np.zeros((D, M)), np.arange(M) % parts
+    for i, d in enumerate(with_cells):
+        n[d] = np.where((of_kind == i % parts) & ((rng.random(M) < 0.7) | (np.arange(M) < parts)), rng.integers(1, 200, M), 0)          # all donors of a part have its first population
+    n = n[:, n.sum(axis=0) > 0]
+    mean = 8.0 + rng.normal(0, 0.5, (D, 1)) + rng.normal(0, 1.0, n.shape[1]) + rng.normal(0, 0.1, n.shape)
+    y_donor, y_kind = (n * mean).sum(axis=1), (n * mean).sum(axis=0)
+    share = n / n.sum(axis=0)
+    want = np.linalg.lstsq(np.diag(n.sum(axis=1)) - share @ n.T, y_donor - share @ y_kind, rcond=1e-10)[0]
+    found = dp._two_way(n, y_donor, y_kind)
+    np.testing.assert_allclose(found, want, rtol=0, atol=1e-12)
+    assert (found[n.sum(axis=1) == 0] == 0).all() or D <= n.shape[1]
+
+
+def test_effects_of_thousands_of_donors_need_no_matrix_of_donors(monkeypatch):
+    seen, solve = [], np.linalg.lstsq
+    monkeypatch.setattr(np.linalg, "lstsq", lambda A, *a, **k: seen.append(A.shape) or solve(A, *a, **k))
+    rng = np.random.default_rng(3)
+    donor, kind = np.repeat(np.arange(3000), 5), rng.integers(4, size=15000)
+    effect = rng.normal(0, 0.4, 3000)
+    found = dp.donor_effect(effect[donor] + np.arange(4.0)[kind], donor, kind, 3000, 4)
+    np.testing.assert_allclose(found, effect - effect.mean(), rtol=0, atol=1e-9)
+    assert seen == [(4, 4)]

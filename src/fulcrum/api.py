@@ -742,6 +742,30 @@ def _probe_is_raw_counts(M) -> bool:
     return True
 
 
+def _auto_embed_from_counts(X, sample_ids, *, device: str, seed: int, n_threads: int | None) -> tuple[np.ndarray, str]:
+    """An embedding of raw counts, and its name in obsm: by Meniscus where that is installed and finds structure, or 30 components of a sparse PCA.
+
+    Meniscus is told which sample a cell is from, for what is physical about a capture, but neither a batch to correct for nor the design: donors are aligned here, blind to the contrast.
+    Only its fit_embed() is used: before that, an embedding came with a search for ambient RNA and doublets that takes minutes and is not needed here.
+    """
+    try:
+        from meniscus import Meniscus
+    except ImportError:
+        Meniscus = None
+    if Meniscus is not None and sample_ids is not None:
+        why = "Installed meniscus lacks fast fit_embed() (requires meniscus-sc>=0.23.0)"
+        if hasattr(Meniscus, "fit_embed"):
+            try:
+                Z = np.asarray(Meniscus(device=device, seed=seed, n_threads=n_threads).fit_embed(X, sample_key=sample_ids, copy=True), dtype=np.float32)
+                if Z.shape[1]:
+                    return Z, "X_meniscus"
+                why = "Meniscus found no structure in these counts"
+            except (ValueError, RuntimeError) as exc:
+                why = f"Meniscus gave no embedding of these counts ({str(exc) or type(exc).__name__})"
+        warnings.warn(f"{why}; using sparse PCA instead.", UserWarning, stacklevel=3)
+    return compute_sparse_pca(X if sp.issparse(X) else sp.csr_matrix(X[:]), n_comps=30), "X_pca"
+
+
 def _extract_design_obs_columns(design: str, obs_columns, sample_key: str, block_key: str | None) -> list[str]:
     """Extract only actual variable names referenced by Patsy formula AST (never string literals like reference='ctrl')."""
     import patsy
@@ -1291,8 +1315,10 @@ def fit(
     Drop-in AnnData API for zero-tuning continuous manifold DA and transcriptional state-shift testing.
     Supports nested/repeated-measures cohorts via block_key (e.g. block_key='patient_id' when sample_key='biopsy_id'),
     multi-DoF omnibus tests, linear contrast expressions, and backed ('r') AnnData objects.
-    layer: where the counts are. Name it for the test of abundance, too: if donors on one side of the contrast were sequenced more deeply or have more cells, both sides are then compared at
-    the same depth and with the same numbers of cells.
+    layer: where the counts are. They serve the test of abundance, too: if donors on one side of the contrast were sequenced more deeply or have more cells, both sides are compared at the
+    same depth and with the same numbers of cells. If it is not named, raw counts are looked for in X, layers["counts"] and raw, unless exposure_norm="none" and test_intrinsic=False.
+    use_rep: the embedding, in obsm. If it is not named, that of Meniscus or Ventris is taken, or else a PCA or another common one; and if there is none, one is made of raw counts, by Meniscus
+    if it is installed (pip install "meniscus-sc>=0.23.0") and by a sparse PCA if not.
     """
     _from_pbx = is_pbx_source(adata)
     if _from_pbx:
@@ -1303,11 +1329,11 @@ def fit(
     _Z_auto: np.ndarray | None = None
     if use_rep is None:
         _rep_cands = (
-            "X_pca", "X_latent", "X_scVI", "X_scvi", "X_scANVI",
+            "X_meniscus", "X_ventris", "X_pca", "X_latent", "X_scVI", "X_scvi", "X_scANVI",
             "X_harmony", "X_pca_harmony", "X_integrated", "X_lsi", "X_emb",
         )
         for cand in _rep_cands:
-            if cand in adata.obsm:
+            if cand in adata.obsm and np.shape(adata.obsm[cand])[1:] != (0,):          # Meniscus leaves no columns where it finds no structure
                 use_rep = cand
                 break
         if use_rep is None:
@@ -1319,13 +1345,16 @@ def fit(
             elif adata.X is not None and adata.shape[0] > 1 and adata.shape[1] > 1 and (_from_pbx or _probe_is_raw_counts(adata.X)):
                 _pca_src = adata.X
             if _pca_src is not None and adata.shape[0] > 1 and _pca_src.shape[1] > 1:
-                _Z_auto = compute_sparse_pca(_pca_src, n_comps=30)
+                _known = sample_key in adata.obs and not adata.obs[sample_key].isna().any()             # if not, that is refused below
+                _Z_auto, use_rep = _auto_embed_from_counts(
+                    _pca_src, adata.obs[sample_key].astype(str).to_numpy() if _known else None, device=device, seed=seed, n_threads=n_threads,
+                )
                 if not getattr(adata, "isbacked", False):
-                    adata.obsm["X_pca"] = _Z_auto
-                use_rep = "X_pca"
+                    adata.obsm[use_rep] = _Z_auto
                 if not _from_pbx:
+                    _how = "30-component log1p sparse PCA" if use_rep == "X_pca" else "a Meniscus embedding"
                     warnings.warn(
-                        "No embedding found in adata.obsm; automatically computed 30-component log1p sparse PCA from raw counts.",
+                        f"No embedding found in adata.obsm; automatically computed {_how} from raw counts.",
                         UserWarning,
                         stacklevel=2,
                     )
@@ -1394,7 +1423,7 @@ def fit(
     else:
         _x_marked_log1p = (exposure_norm == "auto" and "log1p" in adata.uns)
         _x_is_raw = (not _x_marked_log1p) and _probe_is_raw_counts(adata.X)
-        if not allow_non_count and not _x_is_raw:
+        if not allow_non_count and not _x_is_raw and (test_intrinsic or exposure_norm != "none"):
             if "counts" in adata.layers and _probe_is_raw_counts(adata.layers["counts"]):
                 X_expr = adata.layers["counts"]
                 gnames = adata.var_names.to_numpy(dtype=str)
@@ -1417,6 +1446,9 @@ def fit(
                     UserWarning,
                     stacklevel=2,
                 )
+        elif not allow_non_count and exposure_norm != "none":            # for the test of abundance; expression is tested only if asked for
+            X_expr = adata.X
+            gnames = adata.var_names.to_numpy(dtype=str)
         if not _auto_selected_raw and test_intrinsic:
             X_expr = adata.X
             gnames = adata.var_names.to_numpy(dtype=str)

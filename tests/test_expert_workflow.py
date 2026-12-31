@@ -112,6 +112,40 @@ def test_fl02_scanpy_anndata_auto_detects_raw_counts_for_depth_and_state():
     assert float(np.max(np.abs(r_raw.state_fdr - r_st_expl.state_fdr))) == 0.0
 
 
+def test_raw_counts_in_x_bring_the_donors_to_the_same_depth(monkeypatch, tmp_path):
+    """Counts in X are found as those in a layer are: a gap in depth that shows in the embedding is no change of abundance. Nothing else is tested, and X stays as it is."""
+    monkeypatch.setitem(sys.modules, "meniscus", None)
+    _, X, obs = _make_cohort(seed=212, D=12, per=90, G=120, depth_ratio=4.0)
+    kw = dict(design="~ cond", sample_key="donor", contrast="cond", seed=0, device="cpu")
+    a = ad.AnnData(X=X.copy(), obs=obs, layers={"mine": X.copy()})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        found, uneven = fl.fit(a.copy(), **kw), fl.fit(a.copy(), exposure_norm="none", **kw)
+        a.write_h5ad(tmp_path / "a.h5ad")
+        b = ad.read_h5ad(tmp_path / "a.h5ad", backed="r")
+        try:
+            on_disk = fl.fit(b, **kw)
+        finally:
+            b.file.close()
+        named = fl.fit(a, layer="mine", **kw)
+    assert uneven.da_sig.any() and not found.da_sig.any()
+    for other in (named, on_disk):
+        np.testing.assert_array_equal(found.da_fdr, other.da_fdr)
+        np.testing.assert_array_equal(found.da_lfc, other.da_lfc)
+    assert found.states is None and found.intrinsic is None and found.state_sig is None
+    assert (a.X != X).nnz == 0
+    # the switch does the same for counts beside a logged X, and does not take the counts from the test of expression
+    logged = ad.AnnData(X=np.log1p(X.toarray().astype(np.float32)), obs=obs, layers={"counts": X.copy()}, obsm={"X_pca": fl._pbx.compute_sparse_pca(X)})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        beside, off = fl.fit(logged, **kw), fl.fit(logged, exposure_norm="none", **kw)
+        both = fl.fit(logged, exposure_norm="none", test_intrinsic=True, **kw)
+    np.testing.assert_array_equal(beside.da_fdr, found.da_fdr)
+    np.testing.assert_array_equal(off.da_fdr, uneven.da_fdr)
+    np.testing.assert_array_equal(both.da_fdr, found.da_fdr)
+    assert both.states is not None
+
+
 def test_fl03_backed_exporters_nhood_anndata_and_save_load(tmp_path):
     """FL-03: Backed AnnData fit exports clean obs/counts/AnnData/nhood AnnData and round-trips losslessly via save()/load()."""
     Z, X, obs = _make_cohort(seed=303, D=10, per=70, G=100, planted_da=3.0)

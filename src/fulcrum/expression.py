@@ -200,7 +200,7 @@ class References:
 class Table:
     """One community of cells: how its donors and genes vary, whatever their labels, and the contrast with its reference sets.
 
-    C, profile, held: the counts, donors x genes, leaves x genes and leaves x donors. P, W: counts and squared deviations from the leaf's profile, per gene, over all cells of the community.
+    C, profile, held: the counts, donors x genes, leaves x genes and leaves x donors. P, W: counts and their counting variance, per gene, over all cells of the community.
     order: a number for every gene by which they are put in order, so that sums over genes are the same to the last digit whatever their order in the table. sets is 0 if there is nothing to
     compare: too few donors, or donors that are the same.
     """
@@ -1009,7 +1009,7 @@ class States:
         self.cells = keep[np.lexsort((donor_k, place_k))]
         self.begin = np.concatenate([[0], np.cumsum(np.bincount(place_k, minlength=M))])
         self.held = np.bincount(place_k * D + donor_k, self.depth[keep], M * D).reshape(M, D)        # molecules of every donor in every leaf (strictly equalized stay cells!)
-        self.P, self.W = np.zeros((M, X.shape[1])), np.zeros((M, X.shape[1]))
+        self.P, self.W, self.W_within = (np.zeros((M, X.shape[1])) for _ in range(3))
         self.references, self.sets, self.genes = references, len(references.numbers), X.genes if isinstance(X, ThinnedView) else lots(X, threads)[1]
         base_x = X.base if isinstance(X, ThinnedView) else X
         is_int = np.issubdtype(base_x.dtype, np.integer)
@@ -1017,35 +1017,77 @@ class States:
         self._c_dtype = np.float32 if (is_int and float(self.held.sum(axis=0).max(initial=0.0)) <= float(1 << 24)) else np.float64
         self._fast_leaf = is_int and _stream.can_accumulate(X)
 
+    def weights(self, l: int) -> tuple[np.ndarray, np.ndarray, tuple[float, float]]:
+        """For the counting variance within the donors of leaf l: how many of its cells with any molecules every donor has, n, and the weight of every cell, H / ((n - 1) L), L its depth and H that
+        of the donor there, 0 where n < 2. For C the counts of the donor, sum over its cells of weight x^2 less C^2 / (n - 1) is H / (n - 1) sum (x - L C / H)^2 / L: its mean is the counting
+        variance of C however deep the cells are, and whatever the donors differ in (Gauss-Markov).
+        And the grids at which the terms weight x^2 are split in two parts: the sums of either part are exact, so they are the same in whatever order and pieces the cells are read. No sum of terms is
+        above that of weight L^2, and a rest is at most half a step of the first grid."""
+        cells = self.cells[self.begin[l]:self.begin[l + 1]]
+        donor, depth = self.donor[cells], self.depth[cells]
+        n = np.bincount(donor[depth > 0], minlength=len(self.x))
+        some = (depth > 0) & (n[donor] > 1)
+        weight, d = np.zeros(len(cells)), donor[some]
+        weight[some] = self.held[l, d] / ((n[d] - 1) * depth[some])
+        digits = np.finfo(np.float64).nmant
+        coarse = math.ldexp(1.0, math.frexp(2 * float((weight * depth * depth).sum()))[1])
+        return n, weight, (coarse, math.ldexp(coarse, math.frexp(2 * len(cells))[1] - digits))
+
+    def within(self, l: int, C: np.ndarray, n: np.ndarray, squares: np.ndarray) -> np.ndarray:
+        """The counting variance of every gene in leaf l, summed over donors and free of what they differ in. squares, (genes, 2): the sums of weight x^2. Donors with one cell there tell nothing
+        about it: their molecules are taken to be spread as those of the others. A gene that only they have, or all genes if there are no others, vary as W says."""
+        several, total = np.flatnonzero(n > 1), self.P[l]
+        if not len(several):
+            return self.W[l]
+        of_donors, counts, step = np.zeros(len(total)), np.zeros(len(total)), max(1, TOGETHER // 8 // max(len(total), 1))
+        for a in range(0, len(several), step):                       # C may be in single precision, which does not hold its squares
+            rows = several[a:a + step]
+            c = C[rows].astype(np.float64)
+            counts += c.sum(axis=0)
+            np.square(c, out=c)
+            c /= (n[rows] - 1.0)[:, None]
+            c[0] += of_donors                                        # donor after donor, wherever a step ends
+            of_donors = c.sum(axis=0)
+        v = np.maximum(squares[:, 0] + squares[:, 1] - of_donors, 0.0)
+        if len(several) == np.count_nonzero(n):
+            return v
+        return np.where(counts > 0, v * (total / np.maximum(counts, 1e-300)), self.W[l])
+
     def pieces(self, leaves):
-        """The cells of these leaves, one leaf after the other, so many counts at a time; and whether they are the last of their leaf."""
+        """The cells of these leaves, one leaf after the other, so many counts at a time; whether they are the last of their leaf; and their weights, and the grids for these."""
         for l in leaves:
             cells, last, a = self.cells[self.begin[l]:self.begin[l + 1]], False, 0
+            _, weight, grids = self.weights(l)
             end = np.concatenate([[0], np.cumsum(self.X.indptr[cells + 1] - self.X.indptr[cells])])
             while not last:
                 b = min(max(int(np.searchsorted(end, end[a] + TOGETHER, side="right")) - 1, a + 1), len(cells))
                 last = b == len(cells)
-                yield cells[a:b], last
+                yield cells[a:b], last, weight[a:b], grids
                 a = b
 
     def read(self, piece: tuple) -> tuple:
-        """Sums over some cells, per gene: of every donor, of all of them times their depth, and of the squares."""
-        cells, last = piece
+        """Sums over some cells, per gene: of every donor, of all of them times their depth, of the squares, and of these by weight, in two parts."""
+        cells, last, weight, (coarse, fine) = piece
         part = self.X[cells].astype(np.float64)
         of_donors, cross = summed(part, self.donor[cells], len(self.x)).tocoo(), self.depth[cells] @ part
         part.data **= 2
-        return of_donors, cross, np.asarray(part.sum(axis=0)).ravel(), last
+        term = np.repeat(weight, np.diff(part.indptr)) * part.data
+        high = (term + coarse) - coarse
+        low = ((term - high) + fine) - fine
+        return of_donors, cross, np.asarray(part.sum(axis=0)).ravel(), np.column_stack([np.bincount(part.indices, a, part.shape[1]) for a in (high, low)]), last
 
     def of_leaf(self, l: int, some) -> np.ndarray:
-        """The counts of a leaf, donors x genes, from what was read of its cells. Its counts per gene, and the squared deviations of its cells from its profile, are written to P and W."""
-        C, cross, square, last = np.zeros((len(self.x), self.X.shape[1]), dtype=self._c_dtype), 0.0, 0.0, False
+        """The counts of a leaf, donors x genes, from what was read of its cells. Its counts per gene, and the squared deviations of its cells from its profile, are written to P and W, and
+        the counting variance within its donors to W_within."""
+        C, cross, square, squares, last = np.zeros((len(self.x), self.X.shape[1]), dtype=self._c_dtype), 0.0, 0.0, 0.0, False
         while not last:
-            of_donors, c, s, last = next(some)
+            of_donors, c, s, t, last = next(some)
             C[of_donors.row, of_donors.col] += of_donors.data.astype(self._c_dtype, copy=False)
-            cross, square = cross + c, square + s
+            cross, square, squares = cross + c, square + s, squares + t
         self.P[l] = total = C.sum(axis=0, dtype=np.float64)
         p = total / max(total.sum(), 1e-300)
         self.W[l] = np.maximum(square - 2 * p * cross + p * p * np.square(self.depth[self.cells[self.begin[l]:self.begin[l + 1]]]).sum(), 0.0)
+        self.W_within[l] = self.within(l, C, self.weights(l)[0], squares)
         return C
 
     def _of_leaf_direct(self, l: int) -> np.ndarray:
@@ -1055,12 +1097,15 @@ class States:
         total = np.zeros(G, dtype=np.float64)
         cross = np.zeros(G, dtype=np.float64)
         square = np.zeros(G, dtype=np.float64)
+        squares = np.zeros((G, 2), dtype=np.float64)
         cells = self.cells[self.begin[l]:self.begin[l + 1]]
+        n, weight, grids = self.weights(l)
         if len(cells):
-            _stream.accumulate_leaf(self.X, cells, self.donor[cells], self.depth[cells], C, total, cross, square)
+            _stream.accumulate_leaf(self.X, cells, self.donor[cells], self.depth[cells], C, total, cross, square, weight, squares, *grids)
         self.P[l] = total
         p = total / max(float(total.sum()), 1e-300)
         self.W[l] = np.maximum(square - 2.0 * p * cross + p * p * float(np.square(self.depth[cells]).sum()), 0.0)
+        self.W_within[l] = self.within(l, C, n, squares)
         return C
 
     def each(self, nodes: np.ndarray, work, most: int | None = None):
@@ -1129,7 +1174,7 @@ class States:
         """Community v, whose counts are C."""
         leaves = slice(int(self.first[v]), int(self.first[v] + self.count[v]))
         P = self.P[leaves]
-        return Table(C, P.astype(np.float32), self.held[leaves], P.sum(axis=0), self.W[leaves].sum(axis=0), self.X0, self.x, self.references if references is None else references, self.genes)
+        return Table(C, P.astype(np.float32), self.held[leaves], P.sum(axis=0), self.W_within[leaves].sum(axis=0), self.X0, self.x, self.references if references is None else references, self.genes)
 
     def statistics(self) -> tuple[np.ndarray, np.ndarray]:
         """(1 + sets, nodes, questions), the study first, NaN where a community, or a set in it, cannot be tested; and the size of the change in every community of the study."""

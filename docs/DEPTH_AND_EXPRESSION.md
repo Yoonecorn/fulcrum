@@ -207,6 +207,15 @@ differ by at most .02 in recall. They stay on the list of open constants.
 | `_packed.py` | `ThinnedView` | zero-copy | On-the-fly deterministic count thinning over 1-byte pair-encoded `CompactCSR` with bounds-checked negative array indexing |
 
 
+## v0.23.0 additions
+
+- **Counting variance within donors (`expression.py:States.weights`, `States.within`):** for a gene in a leaf, the sum over donors with two cells or more of H / (n - 1) sum (x - L C / H)^2 / L, with L the depths of the n cells, H their sum and C the donor's counts. It is
+  multiplied by all counts of the gene in the leaf over those of these donors, so that donors with one cell take part; a gene that only such donors have keeps the pooled variance. The sums are split at two powers of two that follow from the counts, so that they are exact in any order.
+- **Variance per intrinsic dimension (`trees.py`, `abundance.py`):** for the compositional zero and the smoothing of effect sizes, the kernel by which leaves overlap has the width tr(S) / dims, with dims = tr(S)^2 / tr(S^2), and not tr(S) over the number of coordinates.
+- **Evidence beside a sibling (`abundance.py:Abundance.evidence`, `learn_siblings`):** the two parts of a node have effects with correlation rho. Each keeps its own Student law, and what a joint Student law with rho adds to one with rho = 0 is added, summed over whether the
+  sibling changed. artanh(rho) is read from the pilot draws and shrunk by its variance, 1 / (df - 2) (Fisher 1921); correlations are capped at 0.999.
+- **Donor effects (`depth.py:_two_way`):** the additive model is solved for donors or for kinds of cells, whichever are fewer.
+
 ## v0.20.0 Additions (AST-Verified Constants & Mechanisms)
 
 - **Optional cell-type partitioning (`labels=` / `label_key=`):** `Tree.label` and `Look.label` restrict leaf splitting, membership projection (`trees.py:_memberships_block` with unseen-label fallback `has_own = ~other.all(axis=1)`), donor alignment (`align.py:one_pass`), within-type overlap merging (`hierarchy.py:overlap_tree`), and depth/cell-count stand-in matching (`depth.py:stand_in`, `at_equal_depth`) strictly inside each annotated type while keeping one shared global compositional zero.

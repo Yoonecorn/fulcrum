@@ -264,8 +264,10 @@ def can_accumulate(x):
     return can_read(base)
 
 
-def accumulate_leaf(x, rows, donors, depths, C, total_g, cross, square):
-    """Zero-copy leaf count & moment accumulation matching States.read/of_leaf bit-for-bit."""
+def accumulate_leaf(x, rows, donors, depths, C, total_g, cross, square, weights=None, within=None, coarse=1., fine=1.):
+    """Zero-copy leaf count & moment accumulation matching States.read/of_leaf bit-for-bit.
+
+    within, (genes, 2), if given: the sums of weights * count^2 at two grids, see States.weights."""
     from . import depth
     from ._packed import CompactCSR, ThinnedView, _G_LUT, _X_LUT
 
@@ -290,6 +292,10 @@ def accumulate_leaf(x, rows, donors, depths, C, total_g, cross, square):
     depths = np.ascontiguousarray(depths, dtype=np.float64)
     if donors.shape != rows.shape or depths.shape != rows.shape:
         raise ValueError("donors and depths must match rows shape")
+    if within is not None:
+        weights = np.ascontiguousarray(weights, dtype=np.float64)
+        if weights.shape != rows.shape:
+            raise ValueError("weights must match rows shape")
     if int(donors.min()) < 0 or int(donors.max()) >= C.shape[0]:
         raise IndexError("Donor index out of bounds in accumulate_leaf()")
 
@@ -337,10 +343,11 @@ def accumulate_leaf(x, rows, donors, depths, C, total_g, cross, square):
             loc = np.ascontiguousarray(loc.ravel(), dtype=np.int64)
             first = _starts(probabilities)
         esc_slice = escape[i:j] if packed else escape
+        weighted = () if within is None else (weights[i:j], within, coarse, fine)
         extra = kernel.accumulate(
             starts[i:j], ends[i:j], esc_slice, code, short, col, raw, _G_LUT, _X_LUT,
             p, loc, first, cell, genes, phase, donors[i:j], depths[i:j],
-            n_cols, C, total_g, cross, square, ex_r, ex_c, ex_v, packed, moving,
+            n_cols, C, total_g, cross, square, ex_r, ex_c, ex_v, packed, moving, *weighted,
         )
         if extra:
             if extra > len(ex_r):
@@ -355,4 +362,4 @@ def accumulate_leaf(x, rows, donors, depths, C, total_g, cross, square):
             u_tail = depth.uniform(cell[er], genes[ec], look)
             v_cast = ev.astype(base.dtype) if np.issubdtype(base.dtype, np.integer) else ev
             y_tail = depth.kept(v_cast, p[er], u_tail).astype(np.float64)
-            kernel.accumulate_tail(er, ec, y_tail, donors[i:j], depths[i:j], C, total_g, cross, square)
+            kernel.accumulate_tail(er, ec, y_tail, donors[i:j], depths[i:j], C, total_g, cross, square, *weighted)

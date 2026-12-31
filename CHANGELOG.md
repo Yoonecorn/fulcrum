@@ -1,3 +1,26 @@
+## [0.23.0] — 2026-12-30
+
+### Changes that alter results
+- **Counting variance within donors (expression):** the counting variance of a gene is now taken within donors, weighted by sequencing depth, so that what donors differ in no longer counts as counting noise. With three variable donors against twelve steadier ones, runs with a false expression call fell from 84 to 33 of 240. Donors with one cell in a population are scaled gene by gene. The sums are exact in any order, so the compiled and the pure-Python reader give the same bits. Degrees of freedom of blocked designs use the variance of every donor.
+- **Populations weighed by their intrinsic dimensions (abundance):** overlaps of populations are measured by variance per intrinsic dimension, not per embedding coordinate. This changes the compositional zero and the smoothing of effect sizes, and makes both independent of unused coordinates.
+- **Siblings weighed together (abundance):** the evidence for a change of one part of a lineage takes into account how the two parts move together from donor to donor, which finds more changes within a cell type (recall over 39 planted studies 0.67 to 0.74, together with the change above). The correlation is learnt without the contrast, shrunk by the variance of its inverse hyperbolic tangent, and adds nothing where it is zero.
+- **Raw counts in `adata.X` are used for abundance, too:** without `layer=` and `test_intrinsic`, raw counts in `X` now bring donors to the same sequencing depth, as counts in `layers["counts"]` or `raw` did. `exposure_norm="none"` leaves all of them out. This takes extra time.
+- **Embedding from counts:** without `use_rep`, `X_meniscus` and `X_ventris` are taken before `X_pca`. If there is no embedding, it is made by `fit_embed()` of Meniscus where `meniscus-sc` 0.23.0 or later is installed, and by sparse PCA where it is not. There is no new dependency.
+- **Several `.pbx` files:** genes whose Ensembl `gene/id` differs between files in nothing but its version are now joined. Several versions of such a gene within one file raise `PbxError`.
+
+### Fixed
+- Without an embedding, dense counts and counts on disk raised `AttributeError`.
+- The depth of thousands of donors was compared by solving for every donor; now for the populations if there are fewer of them. The solution is the same.
+
+### What gets worse, or stays limited
+Compared with 0.22.0 on the same data and machines:
+- False alarms from sequencing depth alone rose. With half of the donors at a third of their molecules and nothing else changed, 6 of 100 studies had a false change of abundance (2 before) and 1 of 100 one of expression (0 before). Studies of four groups without a change: 6 of 110 (2 before).
+- With three very variable donors against twelve steadier ones, 33 of 240 studies without a change still have a false expression call (84 before), more than the nominal 5 %. Few changed genes are named there: recall of planted genes fell from 0.36 to 0.03, and the share of false genes from 0.17 to 0.00.
+- An unchanged population can be called along with a strongly changed sibling.
+- In the open benchmark, gradients across a whole cell type are ranked less well in mouse muscle (AUPRC 0.83 to 0.79), and rare populations are found more often there but with more false cells (0.21 to 0.27). On the Dann 25k benchmark the share of false cells rose from 0.24 to 0.26, and up to 10 cells instead of 3 change between seeds.
+- On the Wilk COVID-19 cohort 0.22.0 called nearly all cells for expression. Fewer are called now, and calls differ more between seeds.
+- A test of abundance alone takes longer when raw counts are in `X` (2,600 donors: 6 to 15 s). Fits of whole cohorts took 4 to 20 % longer; expression in 2,600 donors 7 % less.
+
 ## 0.22.0 - 2026-12-30
 
 ### Biobank-Scale Backed Expression & Exact Subspace Orbits
