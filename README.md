@@ -3,6 +3,8 @@
 [![PyPI](https://img.shields.io/pypi/v/fulcrum-sc.svg)](https://pypi.org/project/fulcrum-sc/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 Fulcrum finds which cell populations change in abundance and which change their gene expression across donors in single-cell studies, without requiring pre-defined clusters or dataset-specific tuning.
 
 ![Fulcrum overview: accuracy against existing methods, null calibration under unequal depth, optional cell-type labels, and million-cell memory scaling](figures/fulcrum_overview.png)
