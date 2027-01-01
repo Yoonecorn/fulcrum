@@ -157,8 +157,23 @@ def peers_of(n: np.ndarray, strata: np.ndarray | None, blocks: np.ndarray | None
     return Peers(n, strata, blocks)
 
 
+def moved_places(Z: np.ndarray, at: np.ndarray, centre: np.ndarray, shift: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """Cells Z after a pass that puts the population `at` of a donor from centre to centre - shift and widens it by scale."""
+    mu = centre[at]
+    return (mu - shift[at]) + scale[at, None] * (Z - mu)
+
+
 def one_pass(Z: np.ndarray, code: np.ndarray, D: int, tree: Tree, peers: Peers, threads: int, torch_dev=None) -> tuple[np.ndarray, np.ndarray]:
     """Z after one pass, and for every cell the share of its population that has no counterpart in other donors."""
+    at, birth, *how = pass_of(Z, code, D, tree, peers, threads, torch_dev=torch_dev)
+    out_Z = np.empty_like(Z, dtype=np.float32)
+    for s0 in range(0, len(Z), 65536):
+        out_Z[s0:s0 + 65536] = moved_places(Z[s0:s0 + 65536], at[s0:s0 + 65536], *how)
+    return out_Z, birth[at]
+
+
+def pass_of(Z: np.ndarray, code: np.ndarray, D: int, tree: Tree, peers: Peers, threads: int, torch_dev=None) -> tuple:
+    """One pass in short: for every cell its donor's population, and of those the share without a counterpart in other donors, the centre, the shift and the scale (see moved_places)."""
     N, K = Z.shape
     code_arr = np.asarray(code, dtype=np.int64)
     leaf = np.asarray(tree.leaf, dtype=np.int64)
@@ -372,10 +387,4 @@ def one_pass(Z: np.ndarray, code: np.ndarray, D: int, tree: Tree, peers: Peers, 
     grow = np.where((n >= 4) & (tr > 1e-12), (1 - birth) * np.maximum(0.0, 1 - one_out / (2 * np.maximum(n - 1, 1)) / np.maximum(u * u, 1e-18)), 0.0)
     scale = np.exp(np.clip(grow * u, -1.5, 1.5)).reshape(-1).astype(np.float32)
     centre, shift = C.reshape(D * M, K).astype(np.float32), (keep[:, :, None] * V).reshape(D * M, K).astype(np.float32)
-    out_Z = np.empty_like(Z, dtype=np.float32)
-    for s0 in range(0, N, 65536):
-        s1 = min(s0 + 65536, N)
-        at_b = at[s0:s1]
-        mu_b = centre[at_b]
-        out_Z[s0:s1] = (mu_b - shift[at_b]) + scale[at_b, None] * (Z[s0:s1] - mu_b)
-    return out_Z, birth.ravel()[at]
+    return at, birth.ravel(), centre, shift, scale

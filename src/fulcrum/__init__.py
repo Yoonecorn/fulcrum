@@ -3,7 +3,7 @@ from .api import fit, fit_arrays, FulcrumResult
 from .intrinsic import IntrinsicShiftResult
 from ._pbx import read_pbx, PbxReader, PbxError, is_pbx_source
 
-__version__ = "0.23.1"
+__version__ = "0.24.0"
 __all__ = [
     "fit",
     "fit_arrays",

@@ -2,7 +2,9 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import ast
+import builtins
 import math
+import re
 import warnings
 import numpy as np
 import pandas as pd
@@ -127,6 +129,56 @@ def _is_binary_numeric_col(col: np.ndarray) -> bool:
     return int(np.unique(np.round((arr - lo) / span, 9)).size) == 2
 
 
+def names_in(design: str, columns) -> set[str]:
+    """All names that a formula refers to."""
+    col_set = set(columns)
+    names: set[str] = set()
+    try:
+        desc = patsy.ModelDesc.from_formula(design)
+        for term in desc.rhs_termlist + desc.lhs_termlist:
+            for factor in term.factors:
+                code = getattr(factor, "code", "")
+                if not code:
+                    continue
+                try:
+                    tree = ast.parse(code, mode="eval")
+                    for node in ast.walk(tree):
+                        if isinstance(node, ast.Name):
+                            names.add(node.id)
+                        elif (
+                            isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Name)
+                            and node.func.id == "Q"
+                            and node.args
+                            and isinstance(node.args[0], ast.Constant)
+                            and isinstance(node.args[0].value, str)
+                        ):
+                            names.add(node.args[0].value)
+                except SyntaxError:
+                    if code in col_set:
+                        names.add(code)
+    except Exception:
+        names.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", design))
+        names.update(m[1] for m in re.findall(r"""Q\(\s*(['"])([^'"]+)\1\s*\)""", design))
+    return names
+
+
+def refuse_missing_columns(design: str, table: pd.DataFrame, where: str) -> None:
+    """A ValueError that says which columns of the table a formula asks for in vain, and which there are."""
+    names = names_in(design, table.columns) - set(table.columns)
+    if not names:
+        return
+    alone: set[str] = set()
+    try:
+        alone = {factor.code for term in patsy.ModelDesc.from_formula(design).rhs_termlist for factor in term.factors}
+        patsy.dmatrix(design, data=table.iloc[:2])
+    except patsy.PatsyError as exc:
+        # a name that is a term must be a column; within a term, a name that patsy and Python know is none (bs, C, np and the like)
+        missing = sorted(n for n in names if n in alone or "NameError" in str(exc) and n not in {*patsy.builtins.__dict__, *dir(builtins), *globals()})
+        if missing:
+            raise ValueError(f"design {design!r} asks for {', '.join(map(repr, missing))}, but {where} has no such column. It has: {', '.join(map(str, table.columns)) or 'none'}.") from exc
+
+
 def build_design_matrix(
     sample_meta: pd.DataFrame,
     design: str,
@@ -155,6 +207,7 @@ def build_design_matrix(
                 meta[_col] = meta[_col].to_numpy(dtype=np.float64, na_value=np.nan)
             else:
                 meta[_col] = meta[_col].to_numpy(dtype=object, na_value=np.nan)
+    refuse_missing_columns(design, meta, "sample_meta")
     dm = patsy.dmatrix(design, data=meta, return_type="dataframe")
     if len(dm) != len(meta):
         n_dropped = len(meta) - len(dm)

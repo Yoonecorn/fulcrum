@@ -139,11 +139,9 @@ def main() -> int:
     report: dict = {
         "fulcrum_version": fl.__version__,
         "python": sys.version.split()[0],
-        "native_kernel": str(getattr(fl_stream.kernel, "__name__", None)),
+        "compiled": fl_stream.kernel is not None,                    # not if installed as pure Python: results are the same up to rounding, it takes longer
         "checks": {},
     }
-
-    assert fl_stream.kernel is not None, "Compiled Cython kernel fulcrum._trellis failed to load."
 
     # 1. Planted DA + Intrinsic State-Shift (README Quickstart workflow on backed='r' AnnData)
     ad_sig, cl_sig = make_synthetic_cohort(

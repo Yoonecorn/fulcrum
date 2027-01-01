@@ -1,19 +1,20 @@
 """Many trees over one look at the cells, or over several from each of which other molecules were left out."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.special import gammaincinv
 
-from .align import one_pass, peers_of
+from .align import moved_places, pass_of, peers_of
 from .quantize import _available_memory_bytes, bounded_map, worker_pool
 from .trees import AT_ONCE, GOLDEN, Tree, effective_depth, plant
 
 EVEN = 4.0                       # shape of the gamma law of the weights of the donors: 1 would be Rubin's Bayesian bootstrap, more is less uneven; results do not hang on it
 FEW_GUIDE = 2 ** 13              # cells per guide tree in alignment
 FEW = 2 ** 15                    # cells that the coarsest testing tree sees (preserves rare 1.5% subclusters)
-GUIDES, PASSES = 8, 64           # trees by which donors are brought to each other, and how often at most: three to five times are usual
+GUIDES, PASSES = 8, 64           # trees by which donors are brought to each other, and how often at most: three to twelve times are usual
 
 
 def uneven(trees: int, D: int, seed: list) -> np.ndarray:
@@ -77,12 +78,20 @@ class Look:
         return self.places + self.origin.astype(np.float32)
 
 
+def alike(a: np.ndarray, b: np.ndarray) -> float:
+    """Cosine of the angle between two moves of the cells (cells x coordinates)."""
+    dot = lambda x, y: float(np.einsum("ij,ij->", x, y, dtype=np.float64))
+    return dot(a, b) / max(math.sqrt(dot(a, a) * dot(b, b)), 1e-300)
+
+
 def bring_together(looks: list[Look], here: list, N: int, strata: np.ndarray | None, blocks: np.ndarray | None, seed: int, threads: int, torch_dev=None) -> None:
-    """Move the cells of all looks so that donors lie on each other (align) with deterministic content-seeded guide trees & memory-bounded accumulation."""
+    """Move the cells of all looks so that donors lie on each other (align) with deterministic content-seeded guide trees & memory-bounded accumulation.
+    It is done again until the trees of a pass, or two passes in a row, agree about less than they differ about. The mean of two unit vectors has the squared length (1 + cos) / 2 and their variance is
+    1 - cos, so for two passes that is where the cosine is 1/3. That cells move farther than in the pass before is no sign of an end: moves grow, too, when populations begin to find their counterparts."""
     peers = peers_of(looks[0].n, strata, blocks)
     if not peers.any():
         return
-    L, K_dim, before = len(looks), looks[0].places.shape[1], np.inf
+    L, K_dim, last = len(looks), looks[0].places.shape[1], None
     # Keep ONLY looks[0] starting coordinates (only looks[0].moved is reported) and update look.places IN-PLACE (-2.2 GiB at 1.26M!)
     start0 = looks[0].places.copy()
     geom_seed = 0
@@ -95,46 +104,46 @@ def bring_together(looks: list[Look], here: list, N: int, strata: np.ndarray | N
             if not live_trees:
                 continue
             Z, donor = look.places[order], look.donor[order]
-            per_guide_bytes = max(len(Z) * (K_dim * 8 + 32), 1)
+            per_guide_bytes = max(len(Z) * 32, 1)                    # what a tree does to a cell is that of its donor's population: no guide needs places of its own
             mem_flight = max(1, int((_available_memory_bytes() * 0.25) // per_guide_bytes))
             in_flight = 1 if torch_dev is not None else max(1, min(threads, len(live_trees), mem_flight))
             inner_t = max(threads // in_flight, 1)
 
             def one(tree):
-                places, alone = one_pass(Z, donor, len(look.n), replace(tree, leaf=tree.leaf[order]), peers, inner_t, torch_dev=torch_dev)
-                move = places[back]
-                del places
-                move -= look.places
-                length = np.einsum("ij,ij->i", move, move, dtype=np.float64)
-                return move, length, alone[back]
-            if in_flight == 1:
-                for tree in live_trees:
-                    move, length, alone = one(tree)
-                    away[here[l]] += move
-                    square[here[l]] += length
-                    birth[here[l]] += alone
-                    seen[here[l]] += 1
-                    del move, length, alone
-            else:
-                with worker_pool(in_flight) as pool:
-                    for move, length, alone in bounded_map(pool, in_flight, one, live_trees):
-                        away[here[l]] += move
-                        square[here[l]] += length
-                        birth[here[l]] += alone
-                        seen[here[l]] += 1
+                at, *how = pass_of(Z, donor, len(look.n), replace(tree, leaf=tree.leaf[order]), peers, inner_t, torch_dev=torch_dev)
+                return at[back].astype(np.int32 if len(how[0]) < 2 ** 31 else np.int64), *how
+            rows = np.arange(N, dtype=np.int64)[here[l]]
+
+            def add(s0):
+                """What all trees at hand do to some cells, in the order of the trees."""
+                s, r = slice(s0, s0 + 65536), rows[s0:s0 + 65536]
+                x = look.places[s]
+                for at, alone, *how in found:
+                    move = moved_places(x, at[s], *how)
+                    move -= x
+                    away[r] += move
+                    square[r] += np.einsum("ij,ij->i", move, move, dtype=np.float64)
+                    birth[r] += alone[at[s]]
+            with worker_pool(in_flight) as pool:
+                found = list(bounded_map(pool, in_flight, one, live_trees))
             del Z, donor, order, back
+            with worker_pool(threads) as pool:
+                list(pool.map(add, range(0, len(rows), 65536)))
+            seen[rows] += len(found)
+            del found, rows
         seen = np.maximum(seen, 1)
         away /= seen[:, None].astype(np.float32)
         birth /= seen
         agreed = np.einsum("ij,ij->i", away, away, dtype=np.float64)
         differ = np.maximum(square / seen - agreed, 0) * seen / np.maximum(seen - 1, 1)
-        if agreed.mean() <= differ.mean() or agreed.mean() >= before:
-            break
-        before = agreed.mean()
         away *= np.maximum(0, 1 - differ / seen / np.maximum(agreed, 1e-18))[:, None].astype(np.float32)
+        if agreed.mean() <= differ.mean() or last is not None and alike(away, last) <= 1 / 3:
+            break
         for l, look in enumerate(looks):
             look.places += away[here[l]]
             np.maximum(look.birth, birth[here[l]], out=look.birth)
+        away /= max(float(away.max()), -float(away.min()), 1e-30)    # only its direction is asked for: at most 1, it takes half the memory whatever the unit of the places
+        last = away.astype(np.float16)
         del away, square, birth, seen, agreed, differ
     # Compute moved magnitude in chunks on looks[0] (zero 303 MB float64 temporary!)
     mv0 = np.empty(len(start0), dtype=np.float64)
@@ -189,5 +198,8 @@ class Forest:
         look = self.looks[l]
         places, out = look.places if k < L or L == 1 else self._seen(l, l + L * self.of[L:k].count(l)), np.empty((len(look.order), values.shape[1]))
         label = None if look.label is None else look.label[look.order]
-        out[look.order] = self.trees[k].spread_out(places[look.order], values, torch_dev=torch_dev, label=label)          # in this order: the same to the last digit, whatever the order of the table
+        step = 2 ** 16 if torch_dev is None else max(len(look.order), 1)
+        for s in range(0, len(look.order), step):                    # in this order: the same to the last digit, whatever the order of the table
+            some = look.order[s:s + step]
+            out[some] = self.trees[k].spread_out(places[some], values, torch_dev=torch_dev, label=None if label is None else label[s:s + step])
         return out

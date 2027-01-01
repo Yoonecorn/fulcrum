@@ -243,7 +243,7 @@ def plain(C, by_leaf, held, P, W, X0, x, sets, alike=False):
     room, level = np.array([a @ a for a in load]), left.sum() / mix.sum()
     off, chance = left - level * mix.sum(axis=1), 2 * np.sum(weight ** 2 * noise * (2 * e - noise))
     beyond = max(1 - chance * (D - 1) / np.sum((off / room) ** 2), 0) if level > 0 else 0
-    near = 2 * np.sum((weight * ss) ** 2) / np.sum(weight * ss) ** 2
+    near = np.sqrt(np.finfo(float).eps)                              # of all solutions the one nearest to equal variances
     root = np.linalg.cholesky(mix + near * np.eye(D))
     own_var = lsq_linear(root.T, np.linalg.solve(root, mix.sum(axis=1) + near + (beyond * off / level if beyond else 0)), (0, np.inf), tol=1e-14).x
     if alike or sum(own_var[d] * load[d] @ load[d] for d in range(D)) <= 1e-12 * np.trace(between):
@@ -484,6 +484,40 @@ def test_a_leaf_without_cells_changes_nothing():
     assert np.array_equal(a.p <= 0.05, b.p[:M] <= 0.05) and (a.p <= 0.05).any() and np.isfinite(b.doubt).all()
     key = lambda r: r.genes[r.genes["fdr"] <= 0.05].drop_duplicates("gene").set_index("gene")["lfc"].sort_index()
     assert np.array_equal(np.unique(a.communities["n_cells"]), np.unique(b.communities["n_cells"])) and np.array_equal(key(a).index, key(b).index)
+
+
+def test_leaves_without_cells_are_as_if_they_were_not_there():
+    """Wherever in the hierarchy they are joined, and also if they are joined with each other first: every cell, community and gene is judged the same, to the last digit."""
+    Z, X, donor, kind, arm, _ = cohort(11, change=0.4, genes=200, cells=60)
+    design, test = np.column_stack([np.ones(16), arm]), ex.StateTest(X, donor, np.column_stack([np.ones(16), arm]), 1)
+
+    def infer(leaf, merges, M):
+        qm = SimpleNamespace(donor_codes=donor, cell_leaf_hard=leaf, leaf_masses=np.ones(M), tree=SimpleNamespace(merges=np.array(merges)))
+        look = test.look(X, leaf, qm)
+        r = test.result(look, qm, look.p[leaf])
+        holds = np.array([np.isin(leaf, np.flatnonzero(h)) for h in r.holds])
+        return look.p[leaf], look.doubt[leaf], look.expected[leaf], holds, r
+    a = infer(kind, [[0, 1], [2, 3], [4, 5]], 4)
+    assert (a[0] <= 0.05).any() and (a[4].genes["fdr"] <= 0.05).any()
+    # leaves 0, 3, 5 and 7 hold nothing: 0 is joined with 1, 3 with 5, both of them with 2, and 7 with all others at the very end
+    b = infer(np.array([1, 2, 4, 6])[kind], [[0, 1], [3, 5], [2, 9], [8, 10], [4, 6], [11, 12], [7, 13]], 8)
+    for u, v in zip(a[:4], b[:4]):
+        assert np.array_equal(u, v)
+    for what in ("p", "doubt", "size"):
+        assert np.isfinite(getattr(b[4], what)).all()
+    assert (b[4].community[[0, 3, 5, 7]] == -1).all() and (b[4].p[[0, 3, 5, 7]] == 1).all() and not b[4].holds[:, [0, 3, 5, 7]].any()
+    of = {0: 1, 1: 2, 2: 4, 3: 6, 4: 11, 5: 12}                      # the numbers of the communities are those of the hierarchy that was given
+    for u, v in ((a[4].genes, b[4].genes), (a[4].communities, b[4].communities)):
+        assert np.array_equal(u["community"].map(of), v["community"]) and u.drop(columns="community").equals(v.drop(columns="community"))
+    one = infer(np.full(len(kind), 2), [[0, 1], [2, 3]], 3)          # a single leaf with cells
+    alone = infer(np.zeros(len(kind), int), np.empty((0, 2), int), 1)
+    assert np.array_equal(one[0], alone[0]) and np.array_equal(one[1], alone[1])
+    # so it is if populations that have no cell in common are joined (their overlap is 0): they are no community, whether or not a leaf without cells lies between them
+    apart = np.eye(8)
+    apart[np.ix_([1, 2, 0, 3, 5], [1, 2, 0, 3, 5])] += 0.1
+    c, d = (test.look(X, leaf, SimpleNamespace(donor_codes=donor, cell_leaf_hard=leaf, leaf_masses=np.ones(M), tree=SimpleNamespace(merges=np.array(merges), overlap=G)))
+            for leaf, merges, M, G in ((kind, [[0, 1], [2, 3], [4, 5]], 4, apart[np.ix_([1, 2, 4, 6], [1, 2, 4, 6])]), (np.array([1, 2, 4, 6])[kind], [[0, 1], [3, 5], [2, 9], [8, 10], [4, 6], [11, 12], [7, 13]], 8, apart)))
+    assert c.connected.tolist() == d.connected.tolist() == [True] * 5 + [False] and np.array_equal(c.lbf, d.lbf) and np.array_equal(c.p, d.p[[1, 2, 4, 6]])
 
 
 def test_donors_of_one_arm_may_differ_more_from_each_other():

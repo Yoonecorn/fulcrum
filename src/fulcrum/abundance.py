@@ -38,6 +38,7 @@ from .quantize import worker_pool
 SIZES = tuple(4.0 ** -k for k in range(4))                           # variances of the log fold-changes that are looked for: one e-fold, a half, a quarter, an eighth
 LARGEST = 20.0                   # no log fold-change is larger: nobody has so many cells
 PILOT = 256                      # draws from which it is read how far siblings share their noise: accuracy only
+CELLS_AT_ONCE = 2 ** 16          # memory only
 WATCHED = 2 ** 14                # cells, beside one of every leaf, among which the lowest value of a draw is looked for: run time only
 AT_ONCE, KEPT, PART = 64, 2 ** 23, 2 ** 11    # draws in one array, numbers kept in a tile, nodes at once: run time only
 TELL = 8                         # trees, of all sizes, whose leaves tell what donors have in common: accuracy and run time only
@@ -516,10 +517,10 @@ class Abundance(Forest):
         self.look_of = np.zeros(self.T, dtype=np.int64) if look_of is None else np.asarray(look_of, dtype=np.int64)
         self.first = np.concatenate([[0], np.cumsum(M)])             # leaf of all trees at which a tree begins
         self.leaves = np.concatenate([np.arange(m) + s for m, s in zip(M, self.start)])
-        at, one = leaf + self.first[:-1], np.full(self.first[-1], order[0], dtype=np.int64)          # a cell of every leaf; for a leaf that has none a cell that hangs on the cells alone
+        one = np.full(self.first[-1], order[0], dtype=np.int64)      # a cell of every leaf; for a leaf that has none a cell that hangs on the cells alone
         for t in range(self.T):
-            one[at[order[::-1], t]] = order[::-1]
-        self.watched = at[np.union1d(order[::max(len(order) // WATCHED, 1)], one)]                   # some cells x trees: leaf among all
+            one[self.first[t] + leaf[order[::-1], t]] = order[::-1]
+        self.watched = leaf[np.union1d(order[::max(len(order) // WATCHED, 1)], one)] + self.first[:-1]                 # some cells x trees: leaf among all
         self.tree = np.repeat(np.arange(self.T), M)
         self.w = np.concatenate([t.reference for t in trees]) / self.T
         self.votes = np.concatenate([np.full(len(t), np.exp(-t.heat[2] * t.heat[0]).sum() / len(t)) for t in trees])       # as how many populations a leaf counts: all alike
@@ -910,18 +911,20 @@ class Abundance(Forest):
         i, j, rho = self.siblings
         if along is None or not len(rho):
             return alone
-        rho, half, power = rho[:, None].astype(f), f(-0.5 * self.q), f(-0.5) * nu - f(self.q)
+        rhos, half, power = rho[:, None].astype(f), f(-0.5 * self.q), f(-0.5) * nu - f(self.q)
         plus = lambda a, b: np.maximum(a, b) + np.log1p(np.exp(-np.abs(a - b)))
-        x, y, a, b, alone_i, alone_j, twice = shrunk[i], shrunk[j], t2[i], t2[j], alone[i], alone[j], 2 * along
-
-        def joint(xy, both):
-            xy = xy * rho
-            free = 1 - xy * rho
-            return half * np.log(free) + power * np.log1p(xy * (rho * both - twice) / (free * (nu + both)))          # never less than log(1/2)
-        none, first, second, two = joint(f(1), a + b), joint(x, x * a + b), joint(y, a + y * b), joint(x * y, x * a + y * b)
         yes, no, out = np.log(p).astype(f), np.log1p(-p).astype(f), alone.copy()
-        out[i] = alone_i + plus(no[j] + first, yes[j] + alone_j + two) - plus(no[j] + none, yes[j] + alone_j + second)
-        out[j] = alone_j + plus(no[i] + second, yes[i] + alone_i + two) - plus(no[i] + none, yes[i] + alone_i + first)
+        for s in range(0, len(rhos), PART):                          # some pairs at a time: memory only
+            i, j, _ = (one[s:s + PART] for one in self.siblings)
+            rho, x, y, a, b, alone_i, alone_j, twice = rhos[s:s + PART], shrunk[i], shrunk[j], t2[i], t2[j], alone[i], alone[j], 2 * along[s:s + PART]
+
+            def joint(xy, both):
+                xy = xy * rho
+                free = 1 - xy * rho
+                return half * np.log(free) + power * np.log1p(xy * (rho * both - twice) / (free * (nu + both)))      # never less than log(1/2)
+            none, first, second, two = joint(f(1), a + b), joint(x, x * a + b), joint(y, a + y * b), joint(x * y, x * a + y * b)
+            out[i] = alone_i + plus(no[j] + first, yes[j] + alone_j + two) - plus(no[j] + none, yes[j] + alone_j + second)
+            out[j] = alone_j + plus(no[i] + second, yes[i] + alone_i + two) - plus(no[i] + none, yes[i] + alone_i + first)
         return out
 
     def unchanged(self, t2: np.ndarray, v: np.ndarray, nu: np.ndarray, trusts: list, logs: bool, along: np.ndarray | None = None) -> np.ndarray:
@@ -942,7 +945,7 @@ class Abundance(Forest):
         """The statistic of every cell. leaf: of every cell in every tree (cells x trees); order: of the cells, one that hangs on the cells alone and is otherwise random."""
         level, whole = min(alpha, 0.05), draws is not None
         draws = int(draws) if whole else math.ceil(400 * (1 - level) / level)                        # a p-value of alpha has a standard error of alpha / 20
-        at, D, rng, watched = leaf + self.first[:-1], self.D, np.random.default_rng(seed), self.watched
+        D, rng, watched = self.D, np.random.default_rng(seed), self.watched
         # samples that belong together have one sign for what they have left, but what is lent to them for what was fitted away is chance of each: with one sign it would be fitted away once more
         most = int(np.clip(2 ** 25 // (self.V * D), 8, AT_ONCE))     # memory
         pieces = _batches(rng, self.unit, self.lends, draws, most)
@@ -971,7 +974,7 @@ class Abundance(Forest):
                 t2 = (d * (self.info @ d)).sum(axis=1) / v
                 return self.unchanged(t2, np.broadcast_to(v, t2.shape), np.broadcast_to(nu, t2.shape[1:]), trusts, logs=True, along=self.along(d, v)).sum(axis=1) / len(self.places)
             self.trust, self.leaf_odds = trusts[0], log_odds(sum(pool.map(there, range(0, len(self.places), AT_ONCE // 4))))
-            statistic = self.leaf_odds[at].mean(axis=1)
+            statistic = np.concatenate([self.leaf_odds[leaf[s:s + CELLS_AT_ONCE] + self.first[:-1]].mean(axis=1) for s in range(0, len(leaf), CELLS_AT_ONCE)])
             # Prepare non-mutating float32 views for rank-only draws (preserving float64 study attributes cleanly!)
             for g in self._groups:
                 told32 = g["told"].astype(np.float32)
@@ -1056,7 +1059,10 @@ def changes(trees: list, leaves: list, n: np.ndarray, X0: np.ndarray, Xt: np.nda
     nothing = Changes(np.ones(len(order)), np.zeros(len(order)), [None] * len(trees), [None] * len(trees), lambda level: np.ones(np.shape(level)))
     if not some:
         return nothing
-    leaf = np.stack([leaves[k] for k in some], axis=1)
+    leaf, column = np.empty((len(order), len(some)), dtype=np.int32), {k: j for j, k in enumerate(some)}
+    for k, of_tree in enumerate(leaves):
+        if k in column:
+            leaf[:, column[k]] = of_tree
     test = Abundance([trees[k] for k in some], leaf, order, n[some], X0, Xt, strata, blocks, look_of=None if look_of is None else np.asarray(look_of)[some])
     if test.q == 0 or test.free <= test.q:
         return nothing

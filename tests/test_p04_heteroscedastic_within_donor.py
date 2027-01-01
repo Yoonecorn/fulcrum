@@ -254,3 +254,23 @@ def test_blocked_satterthwaite_df_is_that_of_the_whole_matrix(q, r0):
     np.testing.assert_allclose(both(Xp, np.zeros(n))[2], both(Xp, np.ones(n))[2], rtol=1e-12)
     if r0 < 2:                                                       # the contrast is constant in every block
         np.testing.assert_allclose(both(Xp @ rng.normal(size=(q, q)), om)[1:], (F, df), rtol=1e-9)
+
+
+@pytest.mark.parametrize("design", ["one mean", "pairs", "pairs and three alone", "triples", "covariate"])
+def test_donor_variances_are_the_solution_nearest_to_equal_ones(design):
+    """Not drawn towards each other, so that quiet donors are not taken to be louder than they are; and even between donors that the design cannot tell apart, as the two of a pair."""
+    rng = np.random.default_rng(3)
+    X0 = {"one mean": np.ones((15, 1)), "pairs": np.repeat(np.eye(6), 2, axis=0), "pairs and three alone": np.column_stack([np.ones(15), np.vstack([np.repeat(np.eye(6), 2, axis=0), np.zeros((3, 6))])]),
+          "triples": np.repeat(np.eye(5), 3, axis=0), "covariate": np.column_stack([np.ones(15), rng.normal(size=15)])}[design]
+    U0, D, G = np.linalg.qr(X0)[0], len(X0), 4000
+    true = np.where(np.arange(D) < 4, 0.64, 0.0225)
+    off = np.eye(D) - U0 @ U0.T
+    left, own = np.square(off @ (rng.normal(size=(D, G)) * np.sqrt(true)[:, None])).sum(axis=1), np.diag(off)
+    got = ex.Table._variances_u0(left, U0, 0.0, 2.0 / G)
+    level = left.sum() / own.sum()
+    want = 1.0 + np.linalg.pinv(np.square(off), rcond=1e-9, hermitian=True) @ (left - level * own) / level
+    assert (want > 2.0 / G).all()
+    np.testing.assert_allclose(got, want * own.sum() / (want @ own), rtol=1e-6)
+    if design.startswith("pairs"):
+        np.testing.assert_allclose(got[0:12:2], got[1:12:2], rtol=1e-6)
+

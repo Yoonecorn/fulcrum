@@ -1,3 +1,34 @@
+## [0.24.0] — 2026-12-31
+
+Expression calls are better calibrated, tests of abundance alone take less memory, and alignment no longer stops halfway in rare studies. In all our other comparisons with 0.23.1, abundance results are the same.
+
+### Changes that alter results
+- **Fewer false expression calls when donors vary unequally.** The variance of every donor is now the solution nearest to equal variances, where a small added constant used to pull it off. In simulated studies without any change, where the donors of one group vary far more than those of the other, these had a false expression call:
+
+| Donors | 0.23.1 | 0.24.0 |
+|---|---|---|
+| 3 against 12 (480 studies) | 13 % | 5 % |
+| 4 against 8 (240) | 19 % | 11 % |
+| 6 against 6 (300) | 25 % | 16 % |
+
+  Where donors vary alike nothing changes (3 of 60 studies in both).
+- **Alignment goes on until its passes agree no more.** It used to stop as soon as cells moved farther in one pass than in the pass before. But moves also grow while populations are only beginning to find their counterparts. In 3 of 72 fits of real comparisons it therefore stopped halfway. In 66 of the 72 nothing changes.
+- **Populations without cells in a look** no longer take part in the evidence for the others. Results are the same to the last bit as if they were not there.
+
+### Less memory
+- Guide trees of the alignment keep a table for every population instead of a copy of every cell, with the same results. Abundance alone, for 1,000,000 cells in 50 dimensions: 2.0 instead of 3.2 GiB. Wilk COVID-19 from disk with expression (45,000 cells): 1.9 instead of 2.1 GiB. Where expression sets the peak, little is saved (lupus atlas: 17.4 instead of 17.7 GiB).
+
+### Easier to use
+- `to_obs_df()` and `to_anndata()` go by the names of the cells if they came with the data, also after `save()` and `load()`. The names are in `result.obs_names`.
+- A design that asks for a column that is not there says which one, and which columns there are, before anything is computed.
+- `benchmarks/reproduce_public.py` also runs on a pure-Python install.
+
+### What gets worse, or stays limited
+- With six variable against six steadier donors, 16 % of studies without a change still have a false expression call, and with four against eight 11 %. The nominal rate is 5 %.
+- Slightly fewer changed cells are found with three very variable donors against twelve (95 instead of 96 % in one set of 30 studies, 82 instead of 83 % in another of 60), and slightly fewer changed genes are named.
+- Expression calls still depend on the seed. On Wilk COVID-19 at most 10 instead of 13 % of cells change between two seeds (16 % in both versions with the embedding of the file). On Kong Crohn's disease it is 8 % in both, a little more than before.
+- A GPU gives the same results, but in our tests on an NVIDIA L4 it was not faster than eight CPU cores. The compiled loops for alignment and expression always run on the CPU.
+
 ## [0.23.1] — 2026-12-31
 
 Abundance results are the same as in 0.23.0. Reported communities and genes can differ.

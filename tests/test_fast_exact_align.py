@@ -9,7 +9,10 @@ import pytest
 import fulcrum as fl
 from fulcrum import align
 
+compiled_only = pytest.mark.skipif(fl._stream.kernel is None, reason="calls the compiled _trellis extension itself, which a pure-Python install does not have")
 
+
+@compiled_only
 def test_align_tile_sor_matches_pure_python_including_when_leaves_fewer_than_dims():
     """Exact parity between compiled _trellis.align_tile_sor and pure-Python reference when M < K (e.g. M=6 < K=30) and M > K."""
     assert fl._stream.kernel is not None
@@ -37,6 +40,7 @@ def test_align_tile_sor_matches_pure_python_including_when_leaves_fewer_than_dim
         np.testing.assert_allclose(b_comp, b_pure, rtol=0, atol=1e-6)
 
 
+@compiled_only
 def test_large_d_1024_adversarial_unmatched_and_thread_bit_exactness():
     """At D = 1,024, compiled align.one_pass gives 0.0 error on 256/1023 unmatched share and exact 0.0 1-vs-8 thread parity."""
     assert hasattr(fl._stream.kernel, "align_tile_sor")
@@ -55,6 +59,7 @@ def test_large_d_1024_adversarial_unmatched_and_thread_bit_exactness():
     assert np.array_equal(u1, u8)
 
 
+@compiled_only
 def test_fix1_hostile_align_and_leaf_moments_bounds_reject_without_segfault():
     """FIX-1: Hostile negative/OOB indices, mismatched shapes, and asymmetric diagonal tiles raise ValueError/IndexError (0 SIGSEGV)."""
     k = fl._stream.kernel

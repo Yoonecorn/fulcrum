@@ -4128,6 +4128,33 @@ def test_v0140_alignment_disjoint_donor_stays():
     assert float(np.linalg.norm(Z_al[don_all == "D_DISJOINT"].mean(0) - Z_dis.mean(0))) < 1e-4
 
 
+def test_donors_are_brought_together_although_moves_grow_at_first():
+    """In half of the donors every population lies 13 from where it is in the others, each its own way: farther than the next population. Few find their counterparts at first, so in some of these studies cells
+    move farther in the second pass than in the first. That is no sign that donors have come together."""
+    left, unit = [], lambda a: a / np.linalg.norm(a, axis=-1, keepdims=True)
+    for seed in range(4):
+        rng = np.random.default_rng(seed)
+        centre, _, own = 8 * unit(rng.normal(size=(6, 8))), rng.normal(size=8), unit(rng.normal(size=(6, 8)))
+        donor, kind = np.repeat(np.arange(12), 250), rng.integers(0, 6, 3000)
+        far = donor % 2 == 1
+        Z = _brought_together(centre[kind] + rng.normal(size=(3000, 8)) + 13 * own[kind] * far[:, None], donor)
+        left.append(np.mean([np.linalg.norm(Z[far & (kind == k)].mean(axis=0) - Z[~far & (kind == k)].mean(axis=0)) for k in range(6)]))
+    assert max(left) < 6                                             # 8.4 and 9.1 in two of the four, if it ends when moves grow
+
+
+def test_where_alignment_ends_does_not_hang_on_the_unit_of_the_places():
+    """Moves are compared from pass to pass in half precision, which knows nothing above 65,504 and has few digits below 6e-5."""
+    rng = np.random.default_rng(1)
+    centre, own = 8 * rng.normal(size=(6, 8)) / 8 ** 0.5, rng.normal(size=(6, 8))
+    donor, kind = np.repeat(np.arange(12), 100), rng.integers(0, 6, 1200)
+    Z = (centre[kind] + rng.normal(size=(1200, 8)) + 4 * own[kind] * (donor % 2)[:, None]).astype(np.float32)
+    want = _brought_together(Z, donor)
+    assert np.abs(want - want.mean(axis=0) - (Z - Z.mean(axis=0))).max() > 1
+    for unit in (2.0 ** 20, 2.0 ** -16):
+        with np.errstate(over="raise", invalid="raise"):
+            np.testing.assert_allclose(_brought_together(Z * np.float32(unit), donor) / unit, want, atol=1e-4)
+
+
 def test_v0140_block_key_renaming_exact_zero_flips_and_omnibus_lfc_raw_zero():
     """Within-patient block_key sample+patient renaming gives exact 0 DA/state flips and 0.0 FDR drift; q>=2 omnibus has exact 0.0 lfc_raw_log2."""
     rg = np.random.default_rng(14003)

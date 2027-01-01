@@ -8,7 +8,7 @@ from scipy import sparse
 
 import fulcrum
 from fulcrum import api
-from fulcrum.forest import Look, bring_together
+from fulcrum.forest import Forest, Look, bring_together
 from fulcrum.trees import grow, grow_apart
 
 RESULTS = ("da_fdr", "da_score", "da_lfc", "da_neglog10_p", "da_sig")
@@ -273,3 +273,38 @@ def test_unseen_label_tiebreaker_and_list_labels():
     P, info = res.manifold.tree._memberships_block(mid, label=np.array(["UnseenType"]))
     top = info[0] if P is not None else info[3]
     assert 0 <= int(top[0]) < len(res.manifold.tree)
+
+
+def test_types_reach_all_cells_if_they_are_not_taken_in_tiles():
+    """70,000 cells of two types, more than a tile of 65,536. With a card all are taken at once (so few leaves need none: any device will do here), and every cell must still be told its type."""
+    rng = np.random.default_rng(3)
+    N, D = 70_000, 8
+    donor, kind = np.arange(N) % D, rng.integers(0, 2, N)
+    places = rng.normal(size=(N, 3)).astype(np.float32)
+    places[:, 0] += 1.5 * rng.integers(0, 2, N)                      # two places, and both types in either
+    order = rng.permutation(N)
+    look = Look.at(places, donor, D, order, label=kind)
+    look.tree = look.plant()[0]
+    forest = Forest([look], [np.arange(N)], order, 2, 0, 2)
+    for k, tree in enumerate(forest.trees):
+        values = np.column_stack([tree.label, rng.normal(size=len(tree))]).astype(np.float64)
+        here, there = forest.spread_out(k, values), forest.spread_out(k, values, torch_dev=object())
+        np.testing.assert_allclose(here[:, 0], kind, rtol=0, atol=1e-6)           # a cell belongs to leaves of its own type alone
+        np.testing.assert_array_equal(there, here)
+
+
+def test_types_of_more_than_a_tile_of_cells_on_cuda():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("no card")
+    places, donor, table, kind = cohort(5, cells=6000, fold=2.0)
+    assert len(places) > 2 ** 16
+    here = fit(places, donor, table, labels=names(kind), align="none")
+    assert here.da_sig.any()
+    for device in ("auto", "cuda"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            there = fulcrum.fit_arrays(places, donor, table, design="~ group", contrast="group[T.control]", device=device, labels=names(kind), align="none")
+        np.testing.assert_array_equal(here.da_sig, there.da_sig)
+        for what in ("da_fdr", "da_score", "da_lfc", "da_neglog10_p"):
+            np.testing.assert_allclose(getattr(here, what), getattr(there, what), rtol=0, atol=1e-6)

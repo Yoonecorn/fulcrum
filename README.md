@@ -9,14 +9,14 @@ Fulcrum finds which cell populations change in abundance and which change their 
 
 ![Fulcrum overview: accuracy against existing methods, null calibration under unequal depth, optional cell-type labels, and million-cell memory scaling](https://raw.githubusercontent.com/openevidence/fulcrum/main/figures/fulcrum_overview.png)
 
-*Overview figure. **A**, Mean AUPRC on 16 held-out cohorts (>1.5M cells, 160 planted studies) and false-alarm rate across 32 unchanged studies (reference blind benchmark measured on v0.21.0). **B**, False-alarm rates across donor shuffles, 3× read-depth gaps, and simulated multi-group controls with 95% Wilson intervals; on the 80 held-out donor shuffles, Fulcrum called 8 abundance false alarms (propeller called 4); not shown is a 3-vs-12 unequal-variance expression control at 14% (see Important Usage Notes). **C**, Fulcrum, propeller, and edgeR given the same cell-type labels across 46 held-out public cohorts (4M cells, 273 studies), alongside label-free Fulcrum. **D**, Peak memory and run time on CPU with zero temporary disk files; only the lupus atlas is real data (1M-cell row measured on v0.21.0; in-memory 45.1 GiB reference measured on v0.19.0, where backed mode used 12.6 GiB with identical gene calls).*
+*Overview figure. **A**, Mean AUPRC on 16 held-out cohorts (>1.5M cells, 160 planted studies) and false-alarm rate across 32 unchanged studies (reference blind benchmark measured on v0.21.0). **B**, False-alarm rates with 95% Wilson intervals (orange: above the nominal 5%) across donor shuffles, 3× read-depth gaps, simulated multi-group controls, and simulated expression controls in which the donors of one group vary far more than those of the other. Three of the 12 are clearly above 5%: abundance on the 80 held-out donor shuffles (8 false alarms; propeller had 4), and expression with unequally variable groups at 4 against 8 donors (11%) and 6 against 6 (16%; see Important Usage Notes). The four rows on held-out cohorts were measured on v0.21.0, the others on this release. **C**, Fulcrum, propeller, and edgeR given the same cell-type labels across 46 held-out public cohorts (4M cells, 273 studies), alongside label-free Fulcrum. **D**, Peak memory and run time on CPU with zero temporary disk files; only the lupus atlas is real data (in-memory 45.1 GiB reference measured on v0.19.0, where backed mode used 12.6 GiB with identical gene calls).*
 
 ## Why Fulcrum
 
 - **Finds fine-grained changes without clusters.** Cluster-based pseudobulk methods miss rare subpopulations, continuous trajectories, and shifts inside a broad cell type. Fulcrum partitions cells across a multi-scale forest of randomized trees and tests every population at the donor level.
 - **Resists compositional closure.** When one large cell type expands sharply, neighborhood tests often flag most unchanged cells as depleted. Fulcrum anchors its baseline with a two-walker spectral gauge so unchanged populations stay centered at zero, and warns whenever the reference baseline is ambiguous.
 - **Separates abundance, sequencing depth, and gene expression.** When you pass raw counts, Fulcrum equalizes sequencing depth and donor cell counts across conditions before testing both abundance and per-population gene expression, keeping false alarms near 5% across unequal-depth controls.
-- **Scales to millions of cells on ordinary hardware.** Backed HDF5 inputs, a compact sparse count representation, a matrix-free donor-space solver, and optional compiled loops run a 1.26-million-cell, 30,000-gene lupus atlas in 17.7 GiB of RAM (81 min on 16 virtual CPUs) and a 2,600-donor, 30,000-gene backed biobank in 2.8 GiB (4.9 min on 8) with zero temporary disk files.
+- **Scales to millions of cells on ordinary hardware.** Backed HDF5 inputs, a compact sparse count representation, a matrix-free donor-space solver, and optional compiled loops run a 1.26-million-cell, 30,000-gene lupus atlas in 17.4 GiB of RAM (81 min on 16 virtual CPUs) and a 2,600-donor, 30,000-gene backed biobank in 2.7 GiB (5.6 min on 8) with zero temporary disk files. A test of abundance alone, from an embedding of a million cells in 50 dimensions, takes 2.0 GiB (1.6 min on 4).
 
 ## Installation
 
@@ -24,7 +24,7 @@ Fulcrum finds which cell populations change in abundance and which change their 
 pip install fulcrum-sc
 ```
 
-Optional CUDA GPU acceleration (used automatically for large cohorts or with `device="cuda"`):
+Everything runs on ordinary CPUs, and the compiled loops for alignment and expression always do. With PyTorch, an NVIDIA GPU can take over some other steps (`device="cuda"`). Results are the same. On an NVIDIA L4 beside eight CPU cores, run times were about the same too:
 
 ```bash
 pip install "fulcrum-sc[gpu]"
@@ -89,9 +89,10 @@ The held-out comparisons in the table are not part of these scripts.
 | Unequal-depth controls (100 3× thinned splits, Wilk & Kong) | **6%** abundance, **1%** expression alarms | Nominal 5% error rate (3-arm held-out depth: 0/16 abundance, 1/16 expression) |
 | Annotated cell types (46 public cohorts, 4M cells) | **0.649** AUPRC, **6%** false calls | propeller 0.614 AUPRC (32% false calls) |
 | Multi-group expression (simulated 3–4 arm controls) | **5%** null alarms, **100%** planted recall | Exact multi-group quadratic contrast |
-| Perez lupus atlas (1.26M cells, 274 donors, 30k genes) | **17.7 GiB** backed RAM, 0 temp files | 45.1 GiB in-memory on v0.19.0 (2.5× memory reduction) |
+| Perez lupus atlas (1.26M cells, 274 donors, 30k genes) | **17.4 GiB** backed RAM, 0 temp files | 45.1 GiB in-memory on v0.19.0 (2.6× memory reduction) |
+| Embedding only (1M simulated cells, 50 dimensions, 24 donors) | **2.0 GiB** RAM | 3.2 GiB on the release before this one |
 
-The held-out, annotated, and multi-group rows were measured on earlier releases, and the other two on the release before this one; none was repeated on this one, which changes no abundance result. In the figure above, the same is true of panels A and C, the held-out and simulated rows of panel B, and the 1M-cell row and in-memory reference in panel D.
+The unequal-depth, lupus and embedding-only rows were measured on this release. The held-out, annotated and multi-group rows were measured on earlier releases and not repeated, and neither were panels A and C of the figure, the held-out rows of its panel B, and the in-memory reference in panel D.
 
 ## How It Works
 
@@ -108,9 +109,9 @@ Donor-level abundance shifts are scored across all 32 trees using multi-scale em
 - **Pass raw counts when sequencing depth differs.** Log-normalized or scaled inputs cannot be depth-equalized from embeddings alone; pass raw integer counts via `layer=` (or include `log_depth` in `design`).
 - **Use `labels=` / `label_key=` only with trusted annotations.** Supplying cell-type labels improves accuracy when the biological shift aligns with those boundaries. When labels are uncertain or noisy, use the default label-free setting (`label_key=None`).
 - **Multi-file `.pbx` inputs with separate embeddings.** When passing a list of `.pbx` files with per-file `latent` embeddings, Fulcrum omits them by default with a warning and computes one shared embedding from counts, by [Meniscus](https://github.com/openevidence/meniscus) if version 0.23.0 or later is installed and by PCA if not (pass `allow_separate_latents=True` only when files already share an aligned embedding).
-- **Few, very variable donors on one side.** With three such donors against twelve steadier ones, 14% of simulated studies without any change still had a false expression call, and few of the genes that did change were named.
+- **Groups whose donors vary unequally in expression.** If the donors of one group vary far more than those of the other, expression can be called without any change: in 16% of simulated studies with six against six donors, 11% with four against eight, and 5% with three against twelve, where 5% is the nominal rate. Few of the genes that do change are named in such studies. Groups that vary alike stay at 5%.
 - **Neighboring populations.** When one population changes strongly, an unchanged one that overlaps it, even slightly, can be called with it. Check effect sizes before reading a border as a change.
-- **Expression calls depend on the seed in large, mixed cohorts.** Between two seeds, up to 13% of cells in a COVID-19 blood cohort and up to 46% in a three-group gut cohort changed their expression call. Run several seeds, keep what is called in most of them, and rely on the top genes more than on exact borders. Abundance calls vary much less.
+- **Expression calls depend on the seed in large, mixed cohorts.** Between two seeds, up to 10% of cells in a COVID-19 blood cohort changed their expression call, or 16% with another embedding. In a three-group gut cohort it was 7%, but between 800 and 3,800 cells were called; with a different embedding, up to 46% changed in version 0.23.0. Run several seeds, keep what is called in most of them, and rely on the top genes more than on exact borders. Abundance calls vary less (3% of cells at most in these cohorts).
 - **When most cells shift, the baseline can be wrong.** Proportions alone cannot tell a growing majority from a shrinking minority. In two of six planted studies in which more than half of the cells shifted, nearly all called cells were unchanged ones. Fulcrum warns via `result.alt_reference_lfc_shift` when no baseline holds a majority of the reference weight, but not in every such case.
 - **Very small cohorts.** Designs with a single donor on one side abstain when they cannot support a valid test.
 

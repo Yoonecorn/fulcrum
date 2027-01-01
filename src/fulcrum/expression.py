@@ -597,8 +597,11 @@ class Table:
 
     @staticmethod
     def _variances_u0(left: np.ndarray, U0: np.ndarray, chance: float, weak: float) -> np.ndarray:
-        """Exact KKT-verified matrix-free solver for Rao (1970) non-negative donor variances using thin nuisance basis U0."""
+        """Exact KKT-verified matrix-free solver for Rao (1970) non-negative donor variances using thin nuisance basis U0. Where the design leaves of several donors only what they have in common, as of
+        the two of a pair, nothing tells their variances apart: of all solutions it is the one nearest to equal variances (the limit of a ridge that vanishes, here the least that numbers can tell).
+        weak: how little is known of a variance, and so the least that one is taken to be."""
         D, r0 = U0.shape
+        ridge = math.sqrt(np.finfo(np.float64).eps)
         u2 = np.square(U0).sum(axis=1)
         own = np.maximum(1.0 - u2, 0.0)
         even = own
@@ -610,12 +613,12 @@ class Table:
         differ, by_chance = float(np.square(off[some] / own[some]).sum()), chance * (int(some.sum()) - 1)
         if level <= 0 or differ <= by_chance:
             return np.ones(D)
-        rhs = even + weak + off * (1.0 - by_chance / differ) / level
+        rhs = even + ridge + off * (1.0 - by_chance / differ) / level
         v = np.ones(D, dtype=np.float64)
         U_s = U0[some]
         n_s = len(U_s)
         u2_s = u2[some]
-        d_s = 1.0 - 2.0 * u2_s + weak
+        d_s = 1.0 - 2.0 * u2_s + ridge
         rhs_s = rhs[some]
         converged = False
         if r0 <= 24 and float(d_s.min()) > 1e-6:
@@ -652,7 +655,7 @@ class Table:
                 F[bad_F] = False
                 F[bad_Z] = True
         if not converged:
-            A_s = np.square(np.eye(n_s) - U_s @ U_s.T) + weak * np.eye(n_s)
+            A_s = np.square(np.eye(n_s) - U_s @ U_s.T) + ridge * np.eye(n_s)
             F = np.ones(n_s, dtype=bool)
             v_s = np.zeros(n_s, dtype=np.float64)
             kkt_tol = 1e-12 * max(float(np.abs(rhs_s).max()), 1.0)
@@ -1368,10 +1371,28 @@ class Look:
     doubt: np.ndarray
     expected: np.ndarray
     connected: np.ndarray | None = None      # of every community: False if its two parts have no cell in common, so that it is none
+    nodes: np.ndarray | None = None      # if there are leaves without cells: of every community here, which node of the whole hierarchy it is
 
     def __post_init__(self):
         if self.connected is None:
             self.connected = np.ones(len(self.lbf), dtype=bool)
+
+
+def without_empty(merges: np.ndarray, cells: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The hierarchy of the leaves that have cells. A leaf without any tells nothing, and what it is joined with is the same community before and after. Returned are the merges; of every
+    community left the node that it is in the whole hierarchy, leaves first; and of every node of the whole hierarchy the community of the same cells, -1 if there are none."""
+    M, some = len(cells), np.flatnonzero(cells)
+    nodes, left, is_now = some.tolist(), [], np.full(M + len(merges), -1, dtype=np.int64)
+    is_now[some] = np.arange(len(some))
+    for t, (a, b) in enumerate(merges, start=M):
+        a, b = int(is_now[a]), int(is_now[b])
+        if min(a, b) < 0:
+            is_now[t] = max(a, b)
+        else:
+            is_now[t] = len(nodes)
+            nodes.append(t)
+            left.append((a, b))
+    return np.array(left, dtype=np.int64).reshape(-1, 2), np.array(nodes, dtype=np.int64), is_now
 
 
 class StateTest:
@@ -1421,12 +1442,18 @@ class StateTest:
     def look(self, counts, leaf: np.ndarray, qm, number: int = 0, stays=slice(None), threads: int | None = None) -> Look:
         """leaf: of every cell of counts, the hierarchy of the leaves: that of qm."""
         M, merges, parent, stop = len(qm.leaf_masses), np.empty((0, 2), dtype=np.int64), np.empty(0, dtype=np.int64), None
-        connected = None
+        connected, nodes, whole, leaf = None, None, qm.tree.merges if M > 1 else merges, np.asarray(leaf)
+        cells = np.bincount(leaf, minlength=M)
+        if M > 1 and not cells.all():
+            whole, nodes, is_now = without_empty(whole, cells)
+            leaf, M = is_now[leaf], len(whole) + 1
         if M > 1:
-            merges = qm.tree.merges
+            merges = whole
             parent, stop = stopping_prior(merges)
             # Zero-overlap island disconnection: never stop/pool state evidence across spectrally disconnected islands (G[A, B].sum() == 0)!
             G_ov = getattr(qm.tree, "overlap", None)
+            if nodes is not None and G_ov is not None and G_ov.shape == (len(cells), len(cells)):
+                G_ov = G_ov[np.ix_(nodes[:M], nodes[:M])]
             if G_ov is not None and G_ov.shape == (M, M):
                 connected = np.ones(len(stop), dtype=bool)
                 members = [[i] for i in range(M)]
@@ -1437,7 +1464,7 @@ class StateTest:
                             stop[t_i] = 0.0
                             connected[t_i] = False
                     members.append(ma + mb)
-        states = States(in_rows(counts), self.donor[np.asarray(qm.donor_codes)], np.asarray(leaf), merges, self.X0, self.x, self.references[number], _cpu_worker_budget() if threads is None else _cpu_worker_budget(threads), stays=stays)
+        states = States(in_rows(counts), self.donor[np.asarray(qm.donor_codes)], leaf, merges, self.X0, self.x, self.references[number], _cpu_worker_budget() if threads is None else _cpu_worker_budget(threads), stays=stays)
         T, size = states.statistics()
         lbf = evidence(T, merges)
         if connected is not None:
@@ -1449,11 +1476,24 @@ class StateTest:
             power = np.broadcast_to(shared_noise(merges, stop, lbf), (len(lbf), M - 1))
             expected, doubt, as_it = resolution_posterior(merges, parent, stop, power, lbf, np.broadcast_to(size, lbf.shape), lone_share(M))
         p = np.max([(1 + np.sum(d[1:].min(axis=1)[:, None] <= doubt[0] * (1 + 1e-9), axis=0)) / len(d) for d in (doubt, as_it)], axis=0)
-        return Look(states, parent, lbf[0], size, p, doubt[0], expected[0], connected)
+        doubt, expected = doubt[0], expected[0]
+        if nodes is not None:                                        # a leaf without cells is no evidence, and is told what is found about the cells that it is joined with
+            up, at, now = np.arange(len(is_now)), np.arange(len(cells)), is_now[:len(cells)]
+            up[qm.tree.merges] = np.arange(len(cells), len(is_now))[:, None]
+            while (is_now[at] < 0).any():
+                at = np.where(is_now[at] < 0, up[at], at)
+            first, count = states.first[is_now[at]][:, None], states.count[is_now[at]][:, None]
+            weight = ((states.first[:M] >= first) & (states.first[:M] < first + count)) * cells[nodes[:M]]
+            doubt, expected = (np.where(now < 0, weight @ v / weight.sum(axis=1), v[now]) for v in (doubt, expected))
+            p = np.where(now < 0, 1.0, p[now])
+        return Look(states, parent, lbf[0], size, p, doubt, expected, connected, nodes)
 
     def result(self, look: Look, qm, p: np.ndarray) -> StateChanges:
         """What is reported of a look with the leaves of qm. p: of every cell."""
-        M, states, lbf, leaf, called = len(qm.leaf_masses), look.states, look.lbf, qm.cell_leaf_hard, p <= self.alpha
+        states, lbf, leaf, called = look.states, look.lbf, qm.cell_leaf_hard, p <= self.alpha
+        M, nodes = len(states.merges) + 1, np.arange(len(lbf)) if look.nodes is None else look.nodes
+        if look.nodes is not None:
+            leaf = np.searchsorted(nodes[:M], leaf)
         def best(rank):                                              # from the top down: the best community at or above every node
             rank = np.where(look.connected, rank, -np.inf)
             at = np.arange(len(lbf))
@@ -1478,7 +1518,13 @@ class StateTest:
             "size": np.array([float(look.size[v]) * self.per_unit for v in found]),
             "n_genes": np.array([int(((genes["community"] == v) & (genes["fdr"] <= self.alpha)).sum()) for v in found], dtype=np.int64),
         })
-        return StateChanges(look.p, look.doubt, look.expected * self.per_unit, community, table, np.reshape(within, (len(found), M)).astype(bool), genes, states.sets)
+        holds = np.reshape(within, (len(found), M)).astype(bool)
+        if look.nodes is not None:                                   # communities by their numbers in the whole hierarchy
+            table["community"], genes["community"] = (nodes[a["community"].to_numpy()] for a in (table, genes))
+            every = np.full(len(look.p), -1), np.zeros((len(found), len(look.p)), dtype=bool)
+            every[0][nodes[:M]], every[1][:, nodes[:M]] = np.where(community < 0, -1, nodes[community]), holds
+            community, holds = every
+        return StateChanges(look.p, look.doubt, look.expected * self.per_unit, community, table, holds, genes, states.sets)
 
     def genes(self, look: Look, called: np.ndarray, strongest: np.ndarray) -> pd.DataFrame:
         """Which genes changed, and where. A gene changed in one community or in none; how many did in each is read from all genes, so nothing is paid for looking at many communities if only

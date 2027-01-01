@@ -20,7 +20,7 @@ from ._pbx import compute_sparse_pca, compute_streamed_pca, is_pbx_source, read_
 from .depth import _COMPACT_LOOKS, both_sides_alike, mixed, within_blocks
 from .expression import StateChanges, StateTest, in_rows
 from .forest import Forest, Look, bring_together
-from .glmm import build_design_matrix
+from .glmm import build_design_matrix, names_in, refuse_missing_columns
 from .intrinsic import IntrinsicShiftResult, test_intrinsic_state_shift
 from .looks import together
 from .quantize import QuantizedManifold, _available_memory_bytes, _cpu_worker_budget, _deterministic_blas, _resolve_torch_device, bounded_map, project_leaf_values_streaming, worker_pool
@@ -72,6 +72,7 @@ class FulcrumResult:
     state_community: np.ndarray | None = None  # (N,) the changed community a called cell belongs to, -1 elsewhere
     states: StateChanges | None = None         # changed communities and their genes (contrasts with one degree of freedom)
     input_sha256: str = ""                     # Deterministic <5ms backed-safe SHA-256 provenance digest of inputs
+    obs_names: pd.Index | None = None          # (N,) names of the cells, if they came with an AnnData or .pbx file
 
     def gene_table(self, top_n: int = 30) -> pd.DataFrame:
         """The top_n genes with the strongest evidence for every changed community, each gene where it most probably changed (community, gene, lfc, evidence: the logarithm of the odds that it
@@ -147,7 +148,7 @@ class FulcrumResult:
         return uns
 
     def to_obs_df(self, index=None) -> pd.DataFrame:
-        """Per-cell abundance and state-shift results as a DataFrame (works seamlessly after backed='r' fits)."""
+        """Per-cell abundance and state-shift results as a DataFrame (works seamlessly after backed='r' fits), by the names of the cells if they are known or given (index)."""
         data: dict[str, np.ndarray] = {
             "fulcrum_da_lfc": np.asarray(self.da_lfc),
             "fulcrum_da_fdr": np.asarray(self.da_fdr),
@@ -170,6 +171,8 @@ class FulcrumResult:
         if self.state_community is not None:
             data["fulcrum_state_community"] = np.asarray(self.state_community)
         df = pd.DataFrame(data)
+        if index is None:
+            index = self.obs_names
         if index is not None:
             df.index = pd.Index(index)
         return df
@@ -298,6 +301,8 @@ class FulcrumResult:
             val = getattr(self, nm)
             if val is not None:
                 arrs[nm] = np.asarray(val, dtype=str) if nm == "gene_names" else np.asarray(val)
+        if self.obs_names is not None:
+            arrs["obs_names"], meta["obs_names_name"] = self.obs_names.to_numpy(dtype=str), self.obs_names.name
         if self.states is not None:
             meta["states_sets"] = int(self.states.sets)
             arrs["st_p"] = np.asarray(self.states.p)
@@ -435,6 +440,7 @@ class FulcrumResult:
             state_community=arrs.get("state_community"),
             states=states,
             input_sha256=meta.get("input_sha256", ""),
+            obs_names=pd.Index(arrs["obs_names"], name=meta["obs_names_name"]) if "obs_names" in arrs else None,
         )
 
 
@@ -774,38 +780,7 @@ def _auto_embed_from_counts(X, sample_ids, *, device: str, seed: int, n_threads:
 
 def _extract_design_obs_columns(design: str, obs_columns, sample_key: str, block_key: str | None) -> list[str]:
     """Extract only actual variable names referenced by Patsy formula AST (never string literals like reference='ctrl')."""
-    import patsy
-
-    col_set = set(obs_columns)
-    names: set[str] = set()
-    try:
-        desc = patsy.ModelDesc.from_formula(design)
-        for term in desc.rhs_termlist + desc.lhs_termlist:
-            for factor in term.factors:
-                code = getattr(factor, "code", "")
-                if not code:
-                    continue
-                try:
-                    tree = ast.parse(code, mode="eval")
-                    for node in ast.walk(tree):
-                        if isinstance(node, ast.Name):
-                            names.add(node.id)
-                        elif (
-                            isinstance(node, ast.Call)
-                            and isinstance(node.func, ast.Name)
-                            and node.func.id == "Q"
-                            and node.args
-                            and isinstance(node.args[0], ast.Constant)
-                            and isinstance(node.args[0].value, str)
-                        ):
-                            names.add(node.args[0].value)
-                except SyntaxError:
-                    if code in col_set:
-                        names.add(code)
-    except Exception:
-        import re
-        names.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", design))
-        names.update(m[1] for m in re.findall(r"""Q\(\s*(['"])([^'"]+)\1\s*\)""", design))
+    names = names_in(design, obs_columns)
     if block_key is not None:
         names.add(block_key)
     return [c for c in obs_columns if c in names and c != sample_key]
@@ -1162,7 +1137,7 @@ def _fit_arrays_impl(
                 UserWarning,
                 stacklevel=2,
             )
-        da = changes(trees.trees, [t.leaf[stands[l]] for t, l in zip(trees.trees, trees.of)], np.stack([seen[l].n for l in trees.of]), X0, Xt, batch_strata, blocks_aligned, float(alpha), seed, n_draws, cells,
+        da = changes(trees.trees, (t.leaf[stands[l]] for t, l in zip(trees.trees, trees.of)), np.stack([seen[l].n for l in trees.of]), X0, Xt, batch_strata, blocks_aligned, float(alpha), seed, n_draws, cells,
                      threads, torch_dev=torch_dev, look_of=trees.of)
         of_cells, told = np.zeros((len(donor), 3)), [k for k, v in enumerate(da.leaf_values) if v is not None]
         if told:
@@ -1345,6 +1320,7 @@ def fit(
 
     if adata.shape[0] == 0:
         raise ValueError("There are no cells: adata has no rows.")
+    refuse_missing_columns(design, adata.obs, "adata.obs")
     _Z_auto: np.ndarray | None = None
     if use_rep is None:
         _rep_cands = (
@@ -1517,6 +1493,7 @@ def fit(
         n_threads=n_threads,
     )
 
+    res.obs_names = adata.obs_names
     # Write results cleanly into adata.obs and adata.uns when not backed read-only
     if not _from_pbx and not getattr(adata, "isbacked", False):
         for name, values in res.to_obs_df().items():
